@@ -657,3 +657,12 @@ ipcMain.handle('export-file', async (event, fileId: number) => {
 
   return { ok: true as const, paths: [qualityPath, packetsPath] }
 })
+
+ipcMain.handle('get-accel', (_event, fileId: number) => {
+  return db.prepare(`
+    SELECT rel_ts_ms AS t, x, y, z
+    FROM packets
+    WHERE file_id = ? AND sensor = 'accel'
+    ORDER BY rel_ts_ms
+  `).all(fileId)
+})

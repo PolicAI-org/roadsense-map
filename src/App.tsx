@@ -6,7 +6,7 @@ import ScenePanel from './components/ScenePanel'
 export default function App() {
   const [refreshKey, setRefreshKey] = useState(0);
 
-  const [, setSelectedFileId] = useState<number | null>(null)
+  const [selectedFileId, setSelectedFileId] = useState<number | null>(null)
   type Bounds = [[number, number], [number, number]]
   const [boundsToFit, setBoundsToFit] = useState<Bounds | null>(null)
 
@@ -23,7 +23,7 @@ export default function App() {
           onFitBounds={setBoundsToFit} />
       <Map refreshKey={refreshKey} visibleFileIds={visibleFileIds} boundsToFit={boundsToFit}/>
       <div style={{ flex: 1, height: '100vh' }}>
-        <ScenePanel />
+        <ScenePanel fileId={selectedFileId} />
       </div>
     </div>
   );

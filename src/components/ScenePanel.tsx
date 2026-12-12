@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import Scene from './Scene'
 
-export default function ScenePanel() {
+export default function ScenePanel({ fileId }: { fileId: number | null }) {
   const [width, setWidth] = useState(500)
   const dragging = useRef(false)
 
@@ -29,7 +29,7 @@ export default function ScenePanel() {
           cursor: 'col-resize', zIndex: 10, background: 'var(--border)',
         }}
       />
-      <Scene />
+      <Scene fileId={fileId} />
     </div>
   )
 }
