@@ -13,9 +13,10 @@ interface Props {
   onFitBounds: (bounds: [[number, number], [number, number]]) => void
   onRename: (id: number, name: string) => Promise<void>
   onDelete: () => void
+  onExport: () => void
 }
 
-export default function InfoPanel({ file, stats, visible, onClose, onToggleVisibility, onFitBounds, onRename, onDelete }: Props) {
+export default function InfoPanel({ file, stats, visible, onClose, onToggleVisibility, onFitBounds, onRename, onDelete, onExport }: Props) {
   return (
     <div
       style={{
@@ -67,6 +68,22 @@ export default function InfoPanel({ file, stats, visible, onClose, onToggleVisib
         <InfoPanelSectionStats fileId={file.id} onFitBounds={onFitBounds} />
       </div>
       <div style={{ padding: 16, borderTop: '1px solid var(--border2)', flexShrink: 0 }}>
+        <button
+          onClick={onExport}
+          style={{
+            width: '100%',
+            padding: '10px',
+            background: 'transparent',
+            border: '1px solid var(--nice)',
+            borderRadius: 8,
+            color: 'var(--nice)',
+            fontSize: 14,
+            fontWeight: 600,
+            cursor: 'pointer',
+            margin: '0px 0px 10px 0px',
+          }}>
+          Izvozi posnetek
+        </button>
         <button
           onClick={onDelete}
           style={{

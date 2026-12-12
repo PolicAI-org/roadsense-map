@@ -36,8 +36,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readFile: (path: string) =>
     ipcRenderer.invoke('read-file', path),
 
-  insertRows: (rows: TableRow[], filepath: string,) =>
-    ipcRenderer.invoke('insert-rows', rows, filepath),
+  importFile: (path: string) =>
+    ipcRenderer.invoke('import-file', path) as Promise<{ rows: number; packets: number }>,
+  
+  insertRows: (rows: TableRow[], filepath: string, packets: Packet[] = []) =>
+    ipcRenderer.invoke('insert-rows', rows, filepath, packets),
 
   getCoordinates: () =>
     ipcRenderer.invoke('get-coordinates'),
@@ -71,7 +74,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('load-road-file', path),
 
   getSectionStats: (fileId: number) =>
-    ipcRenderer.invoke('get-section-stats', fileId) as Promise<SectionData[]>
+    ipcRenderer.invoke('get-section-stats', fileId) as Promise<SectionData[]>,
+
+  exportFile: (fileId: number) =>
+    ipcRenderer.invoke('export-file', fileId) as Promise<ExportResult>,
 });
 
 type TableRow = {
@@ -90,4 +96,23 @@ type SectionData = {
   high_count: number,
   medium_count: number,
   low_count: number,
+}
+
+type ExportResult =
+  | {  ok: true; paths: string[] } 
+  | { ok: false; error: 'not-found' | 'canceled' }
+
+type Packet = {
+  unix_ts_ms: number
+  rel_ts_ms: number
+  packet_counter: number
+  sensor: 'gyro' | 'mag' | 'accel'
+  x: number | null
+  y: number | null
+  z: number | null
+  lat: number | null
+  lon: number | null
+  speed_ms: number | null
+  gps_accuracy: number | null
+  is_stale: boolean
 }

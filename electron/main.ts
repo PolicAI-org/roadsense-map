@@ -303,13 +303,22 @@ ipcMain.handle('dialog:open-file', async () => {
   return result.filePaths;
 });
 
-type TableRow = {
-    lat: number
-    lon: number
-    quality: number
+type Packet = {
+  unix_ts_ms: number
+  rel_ts_ms: number
+  packet_counter: number
+  sensor: 'gyro' | 'mag' | 'accel'
+  x: number | null
+  y: number | null
+  z: number | null
+  lat: number | null
+  lon: number | null
+  speed_ms: number | null
+  gps_accuracy: number | null
+  is_stale: boolean
 }
 
-ipcMain.handle('insert-rows', (_event, rows: TableRow[], filepath: string) => {
+/*ipcMain.handle('insert-rows', (_event, rows: TableRow[], filepath: string) => {
   const sectionCoords = db.prepare(`
     SELECT lat, lon, section_id FROM section_coordinates
   `).all() as sectionCoordinates[]
@@ -327,6 +336,75 @@ ipcMain.handle('insert-rows', (_event, rows: TableRow[], filepath: string) => {
   })
 
   insertMany(rows)
+})*/
+
+function parsePacketLine(line: string): Packet | null {
+  const f = line.split(',')
+  if (f.length < 12) return null
+  const num = (s: string) => (s.trim() === '' ? null : Number(s))
+  const sensor = f[3].trim()
+  if (sensor !== 'gyro' && sensor !== 'mag' && sensor !== 'accel') return null
+  return {
+    unix_ts_ms: Number(f[0]),
+    rel_ts_ms: Number(f[1]),
+    packet_counter: Number(f[2]),
+    sensor,
+    x: num(f[4]), y: num(f[5]), z: num(f[6]),
+    lat: num(f[7]), lon: num(f[8]),
+    speed_ms: num(f[9]), gps_accuracy: num(f[10]),
+    is_stale: ['1', 'true'].includes(f[11].trim().toLowerCase()),
+  }
+}
+
+ipcMain.handle('import-file', async (_event, filepath: string) => {
+  const [results, text] = await Promise.all([
+    processFile(filepath, resolvedModelPath),
+    fs.promises.readFile(filepath, 'utf8'),
+  ])
+
+  const packets = text
+    .split(/\r?\n/)
+    .map(parsePacketLine)
+    .filter((p): p is Packet => p !== null)
+
+  if (results.length === 0 && packets.length === 0) {
+    return { rows: 0, packets: 0 }
+  }
+
+  const sectionCoords = db.prepare(`
+    SELECT lat, lon, section_id FROM section_coordinates
+  `).all() as sectionCoordinates[]
+
+  const insertFile = db.prepare(`INSERT INTO files (file_name, title) VALUES (?, ?)`)
+  const insertCoord = db.prepare(`
+    INSERT INTO coordinates (lat, lon, quality, file_id, section_id) VALUES (?, ?, ?, ?, ?)
+  `)
+  const insertPacket = db.prepare(`
+    INSERT INTO packets
+      (file_id, unix_ts_ms, rel_ts_ms, packet_counter, sensor, x, y, z, lat, lon, speed_ms, gps_accuracy, is_stale)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const filename = path.basename(filepath, '.csv')
+
+  const importAll = db.transaction(() => {
+    const { lastInsertRowid } = insertFile.run(filename, filename)
+    for (const r of results) {
+      const section_id = findNearestRoad(r.lat, r.lon, sectionCoords)
+      insertCoord.run(r.lat, r.lon, r.quality, lastInsertRowid, section_id)
+    }
+    for (const p of packets) {
+      insertPacket.run(
+        lastInsertRowid,
+        p.unix_ts_ms, p.rel_ts_ms, p.packet_counter, p.sensor,
+        p.x, p.y, p.z,
+        p.lat, p.lon, p.speed_ms, p.gps_accuracy,
+        p.is_stale ? 1 : 0,
+      )
+    }
+  })
+  importAll()
+
+  return { rows: results.length, packets: packets.length }
 })
 
 ipcMain.handle('read-file', async (_event, filePath: string) => {
@@ -526,4 +604,56 @@ ipcMain.handle("get-section-stats", (_event, fileId: number) => {
   }
 
   return result
+})
+
+ipcMain.handle('export-file', async (event, fileId: number) => {
+  const file = db
+    .prepare('SELECT id, title FROM files WHERE id = ?')
+    .get(fileId) as { id: number; title: string } | undefined
+  if (!file) return { ok: false, error: 'not-found' as const }
+
+  const win = BrowserWindow.fromWebContents(event.sender)
+  const safeTitle = (file.title || 'posnetek').replace(/[\\/:*?"<>|]/g, '_')
+  const options = {
+    title: 'Izvozi posnetek',
+    defaultPath: `${safeTitle}.csv`,
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
+  }
+  const { canceled, filePath } = win
+    ? await dialog.showSaveDialog(win, options)
+    : await dialog.showSaveDialog(options)
+  if (canceled || !filePath) return { ok: false, error: 'canceled' as const }
+
+  const parsed = path.parse(filePath)
+  const base = path.join(parsed.dir, parsed.name)
+  const qualityPath = `${base}_koordinate.csv`
+  const packetsPath = `${base}_paketi.csv`
+
+  const rows = db
+    .prepare('SELECT quality, lon, lat FROM coordinates WHERE file_id = ? ORDER BY id')
+    .all(fileId) as { quality: number; lon: number; lat: number }[]
+  const qualityCsv = rows.map(r => `${r.lat},${r.lon},${r.quality},`).join('\n') + '\n'
+
+  const packets = db
+    .prepare(`
+      SELECT unix_ts_ms, rel_ts_ms, packet_counter, sensor, x, y, z,
+             lat, lon, speed_ms, gps_accuracy, is_stale
+      FROM packets WHERE file_id = ? ORDER BY id
+    `)
+    .all(fileId) as Record<string, number | string | null>[]
+
+  const header = 'unix_ts_ms,rel_ts_ms,packet_counter,sensor,x,y,z,lat,lon,speed_ms,gps_accuracy,is_stale'
+  const packetsCsv =
+    header + '\n' +
+    packets.map(p => [
+      p.unix_ts_ms, p.rel_ts_ms, p.packet_counter, p.sensor, p.x, p.y, p.z,
+      p.lat, p.lon, p.speed_ms, p.gps_accuracy, p.is_stale,
+    ].map(v => v ?? '').join(',')).join('\n') + '\n'
+
+  await Promise.all([
+    fs.promises.writeFile(qualityPath, qualityCsv, 'utf-8'),
+    fs.promises.writeFile(packetsPath, packetsCsv, 'utf-8'),
+  ])
+
+  return { ok: true as const, paths: [qualityPath, packetsPath] }
 })

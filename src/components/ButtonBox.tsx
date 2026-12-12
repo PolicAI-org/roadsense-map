@@ -7,8 +7,7 @@ export default function ButtonBox({ setRefreshKey }: { setRefreshKey: Dispatch<S
         const files = await window.electronAPI.openFile()
         if (!files) return
 
-        const text = await window.electronAPI.readFile(files[0])
-        window.electronAPI.insertRows(parseCSV(text), files[0])
+        await window.electronAPI.importFile(files[0])
 
         setRefreshKey(prev => prev + 1)
     }
@@ -21,35 +20,6 @@ export default function ButtonBox({ setRefreshKey }: { setRefreshKey: Dispatch<S
 
         setRefreshKey(prev => prev + 1)
     }
-
-    type TableRow = {
-      lat: number
-      lon: number
-      quality: number
-  }
-  
-  function parseCSV(text: string): TableRow[] {
-    const rows = text.trim().split('\n').slice(1);
-  
-    const result: TableRow[] = [];
-  
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-  
-      const [lat, lon, quality] = row.split(',');
-  
-      if (!lat || !lon || !quality) continue;
-      if (lat === 'null' || lon === 'null' || quality === 'null') continue;
-  
-      result.push({
-        lat: Number(lat),
-        lon: Number(lon),
-        quality: Number(quality)
-      })
-    }
-  
-    return result;
-  }
 
   return (
     <div style={{ padding: "16px 18px", display: "flex", flexDirection: "column", gap: "8px", borderBottom: "1px solid var(--border2)" }}>
