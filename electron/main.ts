@@ -303,12 +303,6 @@ ipcMain.handle('dialog:open-file', async () => {
   return result.filePaths;
 });
 
-type TableRow = {
-    lat: number
-    lon: number
-    quality: number
-}
-
 type Packet = {
   unix_ts_ms: number
   rel_ts_ms: number
