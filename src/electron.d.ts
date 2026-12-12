@@ -24,6 +24,7 @@ declare global {
       getGlobalStats: () => Promise<GlobalStats>
       loadRoadFile: (path: string) => void
       getSectionStats: (fileId: number) => SectionData[]
+      exportFile: (fileId: number) => ExportResult
     }
   }
 }

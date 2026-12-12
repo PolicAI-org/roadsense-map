@@ -98,6 +98,12 @@ export default function Sidebar({ refreshKey, setRefreshKey, onSelect, onDelete,
             setInfoFile(null)
             onDelete()
           }}
+          onExport={async () => {
+            const result = await window.electronAPI.exportFile(infoFile.id)
+            if (!result.ok && result.error !== 'canceled') {
+              console.error('Izvoz ni uspel:', result.error)
+            }
+          }}
         />
       )} 
     </div>

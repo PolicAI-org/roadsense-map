@@ -71,7 +71,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('load-road-file', path),
 
   getSectionStats: (fileId: number) =>
-    ipcRenderer.invoke('get-section-stats', fileId) as Promise<SectionData[]>
+    ipcRenderer.invoke('get-section-stats', fileId) as Promise<SectionData[]>,
+
+  exportFile: (fileId: number) =>
+    ipcRenderer.invoke('export-file', fileId) as Promise<ExportResult>,
 });
 
 type TableRow = {
@@ -91,3 +94,7 @@ type SectionData = {
   medium_count: number,
   low_count: number,
 }
+
+type ExportResult =
+  | { ok: true; path: string }
+  | { ok: false; error: 'not-found' | 'canceled' }

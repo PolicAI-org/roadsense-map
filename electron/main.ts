@@ -527,3 +527,31 @@ ipcMain.handle("get-section-stats", (_event, fileId: number) => {
 
   return result
 })
+
+ipcMain.handle('export-file', async (event, fileId: number) => {
+  const file = db
+    .prepare('SELECT id, title FROM files WHERE id = ?')
+    .get(fileId) as { id: number; title: string } | undefined
+  if (!file) return { ok: false, error: 'not-found' as const }
+
+  const win = BrowserWindow.fromWebContents(event.sender)
+  const safeTitle = (file.title || 'posnetek').replace(/[\\/:*?"<>|]/g, '_')
+  const options = {
+    title: 'Izvozi posnetek',
+    defaultPath: `${safeTitle}.csv`,
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
+  }
+  const { canceled, filePath } = win
+    ? await dialog.showSaveDialog(win, options)
+    : await dialog.showSaveDialog(options)
+  if (canceled || !filePath) return { ok: false, error: 'canceled' as const }
+
+  const rows = db
+    .prepare('SELECT quality, lon, lat FROM coordinates WHERE file_id = ? ORDER BY id')
+    .all(fileId) as { quality: number; lon: number; lat: number }[]
+
+  const content = rows.map(r => `${r.lat},${r.lon},${r.quality}`).join('\n') + '\n'
+
+  await fs.promises.writeFile(filePath, content, 'utf-8')
+  return { ok: true as const, path: filePath }
+})
