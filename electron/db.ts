@@ -38,7 +38,27 @@ db.exec(`
     section_id INTEGER,
     FOREIGN KEY (file_id) REFERENCES files(id),
     FOREIGN KEY (section_id) REFERENCES sections(id) 
-  )
+  );
+
+  CREATE TABLE IF NOT EXISTS packets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL,
+    unix_ts_ms INTEGER NOT NULL,
+    rel_ts_ms INTEGER NOT NULL,
+    packet_counter INTEGER NOT NULL,
+    sensor TEXT NOT NULL CHECK (sensor IN ('gyro', 'mag', 'accel')),
+    x REAL,
+    y REAL,
+    z REAL,
+    lat REAL,
+    lon REAL,
+    speed_ms REAL,
+    gps_accuracy REAL,
+    is_stale INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_packets_file_id ON packets(file_id);
 `);
 
 export default db;

@@ -6,6 +6,7 @@ declare global {
       openFile: () => Promise<string[] | null>
       readFile: (path: string) => Promise<string>
       insertRows: (rows: { lat: number; lon: number; quality: number }[], filepath: string) => Promise<void>
+      importFile: (path: string) => Promise<{ rows: number; packets: number }>
       getFiles: () => Promise<{ id: number; file_name: string; title: string; stored_at: string }[]>
       deleteFile: (fileId: number) => Promise<void>
       renameFile: (fileId: number, newName: string) => Promise<void>

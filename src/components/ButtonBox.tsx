@@ -7,8 +7,7 @@ export default function ButtonBox({ setRefreshKey }: { setRefreshKey: Dispatch<S
         const files = await window.electronAPI.openFile()
         if (!files) return
 
-        const text = await window.electronAPI.readFile(files[0])
-        window.electronAPI.insertRows(parseCSV(text), files[0])
+        await window.electronAPI.importFile(files[0])
 
         setRefreshKey(prev => prev + 1)
     }
