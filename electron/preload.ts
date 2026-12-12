@@ -78,6 +78,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   exportFile: (fileId: number) =>
     ipcRenderer.invoke('export-file', fileId) as Promise<ExportResult>,
+
+  getAccel: (fileId: number) =>
+    ipcRenderer.invoke('get-accel', fileId) as Promise<{ t: number; x: number; y: number; z: number }[]>,
 });
 
 type TableRow = {
