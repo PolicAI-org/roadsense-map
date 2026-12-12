@@ -630,12 +630,36 @@ ipcMain.handle('export-file', async (event, fileId: number) => {
     : await dialog.showSaveDialog(options)
   if (canceled || !filePath) return { ok: false, error: 'canceled' as const }
 
+  const parsed = path.parse(filePath)
+  const base = path.join(parsed.dir, parsed.name)
+  const qualityPath = `${base}_koordinate.csv`
+  const packetsPath = `${base}_paketi.csv`
+
   const rows = db
     .prepare('SELECT quality, lon, lat FROM coordinates WHERE file_id = ? ORDER BY id')
     .all(fileId) as { quality: number; lon: number; lat: number }[]
+  const qualityCsv = rows.map(r => `${r.lat},${r.lon},${r.quality},`).join('\n') + '\n'
 
-  const content = rows.map(r => `${r.lat},${r.lon},${r.quality}`).join('\n') + '\n'
+  const packets = db
+    .prepare(`
+      SELECT unix_ts_ms, rel_ts_ms, packet_counter, sensor, x, y, z,
+             lat, lon, speed_ms, gps_accuracy, is_stale
+      FROM packets WHERE file_id = ? ORDER BY id
+    `)
+    .all(fileId) as Record<string, number | string | null>[]
 
-  await fs.promises.writeFile(filePath, content, 'utf-8')
-  return { ok: true as const, path: filePath }
+  const header = 'unix_ts_ms,rel_ts_ms,packet_counter,sensor,x,y,z,lat,lon,speed_ms,gps_accuracy,is_stale'
+  const packetsCsv =
+    header + '\n' +
+    packets.map(p => [
+      p.unix_ts_ms, p.rel_ts_ms, p.packet_counter, p.sensor, p.x, p.y, p.z,
+      p.lat, p.lon, p.speed_ms, p.gps_accuracy, p.is_stale,
+    ].map(v => v ?? '').join(',')).join('\n') + '\n'
+
+  await Promise.all([
+    fs.promises.writeFile(qualityPath, qualityCsv, 'utf-8'),
+    fs.promises.writeFile(packetsPath, packetsCsv, 'utf-8'),
+  ])
+
+  return { ok: true as const, paths: [qualityPath, packetsPath] }
 })

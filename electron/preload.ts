@@ -99,7 +99,7 @@ type SectionData = {
 }
 
 type ExportResult =
-  | { ok: true; path: string }
+  | {  ok: true; paths: string[] } 
   | { ok: false; error: 'not-found' | 'canceled' }
 
 type Packet = {
