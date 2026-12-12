@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import Map from './Map';
 import Sidebar from './components/Sidebar';
-import Scene from './components/Scene'
+import ScenePanel from './components/ScenePanel'
 
 export default function App() {
   const [refreshKey, setRefreshKey] = useState(0);
@@ -23,7 +23,7 @@ export default function App() {
           onFitBounds={setBoundsToFit} />
       <Map refreshKey={refreshKey} visibleFileIds={visibleFileIds} boundsToFit={boundsToFit}/>
       <div style={{ flex: 1, height: '100vh' }}>
-        <Scene />
+        <ScenePanel />
       </div>
     </div>
   );
