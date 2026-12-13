@@ -15,7 +15,11 @@ import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
 import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 
 type PacketData = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }
-type Motion = { t: number; pitch: number; roll: number; yaw: number; bounce: number }
+type Motion = {
+  t: number
+  pitch: number; roll: number; yaw: number; bounce: number
+  rp: number; rr: number; ry: number
+}
 type RoadQuality = 1 | 2 | 3
 type RoadTile = {
   root: THREE.Group
@@ -74,11 +78,15 @@ function toMotion(samples: PacketData[]): Motion[] {
   const accelMean = mean('accel')
 
   const out: Motion[] = []
+  let rp = 0, rr = 0, ry = 0
   let pitch = 0, roll = 0, yaw = 0, bounce = 0
   let lastGyroT: number | null = null
 
   for (const s of samples) {
     if (s.sensor === 'gyro') {
+      rp = -s.x * GYRO_DPS_PER_LSB
+      rr = -s.y * GYRO_DPS_PER_LSB
+      ry =  s.z * GYRO_DPS_PER_LSB
       if (lastGyroT !== null) {
         const dt = (s.t - lastGyroT) / 1000
         pitch += -(s.x - gyroBias.x) * GYRO_RAD_PER_LSB * dt
@@ -89,7 +97,7 @@ function toMotion(samples: PacketData[]): Motion[] {
     } else {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
     }
-    out.push({ t: s.t, pitch, roll, yaw, bounce })
+    out.push({ t: s.t, pitch, roll, yaw, bounce, rp, rr, ry })
   }
   return out
 }
@@ -213,6 +221,7 @@ export default function Scene({ fileId }: { fileId: number | null }) {
   const [driveReady, setDriveReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const readoutRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     let active = true
@@ -439,6 +448,9 @@ export default function Scene({ fileId }: { fileId: number | null }) {
             roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
             yaw: THREE.MathUtils.lerp(current.yaw, next.yaw, alpha),
             bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
+            rp: THREE.MathUtils.lerp(current.rp, next.rp, alpha),
+            rr: THREE.MathUtils.lerp(current.rr, next.rr, alpha),
+            ry: THREE.MathUtils.lerp(current.ry, next.ry, alpha),
           }
         }
       }
@@ -482,6 +494,19 @@ export default function Scene({ fileId }: { fileId: number | null }) {
           tile.variants[3].visible = quality === 3
         }
       })
+
+      if (readoutRef.current) {
+        if (driveReadyRef.current && motionSample) {
+          const deg = (rad: number) => (rad * 180 / Math.PI).toFixed(1)
+          const rate = (v: number) => v.toFixed(1)
+          readoutRef.current.textContent =
+            `Nagib: ${deg(motionSample.pitch)}°   ${rate(motionSample.rp)} °/s\n` +
+            `Prečni nagib: ${deg(motionSample.roll)}°   ${rate(motionSample.rr)} °/s\n` +
+            `Smer: ${deg(motionSample.yaw)}°   ${rate(motionSample.ry)} °/s`
+        } else {
+          readoutRef.current.textContent = ''
+        }
+      }
 
       if (vehicleRig) {
         const targetPitch = driveReadyRef.current && motionSample
@@ -585,6 +610,16 @@ export default function Scene({ fileId }: { fileId: number | null }) {
         <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
         {ROAD_LABELS[displayedQuality]}
       </div>}
+      {driveReady && <div ref={readoutRef} style={{
+        position: 'absolute', top: 56, left: 16, zIndex: 2,
+        padding: '7px 11px', borderRadius: 8,
+        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
+        border: '1px solid rgba(255,255,255,0.12)',
+        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
+        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
+        fontVariantNumeric: 'tabular-nums', lineHeight: 1.5,
+        whiteSpace: 'pre',
+      }} />}
       {(loading || loadError) && (
         <div style={{
           position: 'absolute', inset: 0, zIndex: 3,
