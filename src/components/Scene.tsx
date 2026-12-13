@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
+import type { PlaybackPosition } from '../playback'
 
 import carModelUrl from '../assets/car_stolen.obj?url'
 import carBodyTextureUrl from '../assets/CompactBlue.png'
@@ -17,10 +18,17 @@ import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 type Accel = { t: number; x: number; y: number; z: number }
 type Motion = { t: number; pitch: number; roll: number; bounce: number }
 type RoadQuality = 1 | 2 | 3
+type Coordinate = { lat: number; lon: number; quality: number }
+type RouteData = {
+  curve: THREE.CatmullRomCurve3
+  length: number
+  qualities: RoadQuality[]
+  origin: { lat: number; lon: number }
+  metersPerLongitudeDegree: number
+}
 type RoadTile = {
   root: THREE.Group
   variants: Record<RoadQuality, THREE.Object3D>
-  logicalIndex: number
   quality: RoadQuality
 }
 
@@ -36,15 +44,59 @@ const ROAD_COLORS: Record<RoadQuality, string> = {
   3: '#ef4444',
 }
 
-const ROAD_TILE_LENGTH = 3.28
+const ROAD_TILE_SPACING = 3
 const ROAD_TILE_COUNT = 13
 const ROAD_SPEED = 3.2
 const CAR_BASE_Y = 0.035
+const Y_AXIS = new THREE.Vector3(0, 1, 0)
 
 function clampQuality(value: number): RoadQuality {
   if (value >= 3) return 3
   if (value >= 2) return 2
   return 1
+}
+
+function buildRoute(coordinates: Coordinate[]): RouteData | null {
+  const valid = coordinates.filter(point => (
+    Number.isFinite(point.lat) && Number.isFinite(point.lon)
+  ))
+  if (valid.length < 2) return null
+
+  const origin = valid[0]
+  const latitudeRadians = origin.lat * Math.PI / 180
+  const metersPerLongitudeDegree = 111_320 * Math.cos(latitudeRadians)
+  const points: THREE.Vector3[] = []
+  const qualities: RoadQuality[] = []
+
+  valid.forEach(point => {
+    const local = new THREE.Vector3(
+      (point.lon - origin.lon) * metersPerLongitudeDegree,
+      0,
+      (point.lat - origin.lat) * 110_540,
+    )
+    const previous = points[points.length - 1]
+    if (previous && previous.distanceToSquared(local) < 0.25) return
+    points.push(local)
+    qualities.push(clampQuality(point.quality))
+  })
+  if (points.length < 2) return null
+
+  const smoothed = points.map((point, index) => {
+    if (index === 0 || index === points.length - 1) return point.clone()
+    const from = Math.max(0, index - 2)
+    const to = Math.min(points.length - 1, index + 2)
+    const average = new THREE.Vector3()
+    for (let cursor = from; cursor <= to; cursor++) average.add(points[cursor])
+    return average.multiplyScalar(1 / (to - from + 1))
+  })
+
+  const curve = new THREE.CatmullRomCurve3(smoothed, false, 'centripetal', 0.35)
+  curve.arcLengthDivisions = Math.min(5000, Math.max(200, smoothed.length * 4))
+  curve.updateArcLengths()
+  const length = curve.getLength()
+  return length >= 1
+    ? { curve, length, qualities, origin, metersPerLongitudeDegree }
+    : null
 }
 
 function toMotion(samples: Accel[]): Motion[] {
@@ -188,11 +240,16 @@ function disposeScene(scene: THREE.Scene) {
   textures.forEach(texture => texture.dispose())
 }
 
-export default function Scene({ fileId }: { fileId: number | null }) {
+export default function Scene({ fileId, onPositionChange }: {
+  fileId: number | null
+  onPositionChange: (position: PlaybackPosition | null) => void
+}) {
   const mountRef = useRef<HTMLDivElement>(null)
   const motionRef = useRef<Motion[]>([])
   const qualitiesRef = useRef<RoadQuality[]>([1])
+  const routeRef = useRef<RouteData | null>(null)
   const driveReadyRef = useRef(false)
+  const positionCallbackRef = useRef(onPositionChange)
   const playRef = useRef({ start: performance.now(), idx: 0 })
   const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
   const [driveReady, setDriveReady] = useState(false)
@@ -200,10 +257,16 @@ export default function Scene({ fileId }: { fileId: number | null }) {
   const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
+    positionCallbackRef.current = onPositionChange
+  }, [onPositionChange])
+
+  useEffect(() => {
     let active = true
     motionRef.current = []
     qualitiesRef.current = [1]
+    routeRef.current = null
     driveReadyRef.current = false
+    positionCallbackRef.current(null)
     setDriveReady(false)
     playRef.current = { start: performance.now(), idx: 0 }
     setDisplayedQuality(1)
@@ -214,13 +277,13 @@ export default function Scene({ fileId }: { fileId: number | null }) {
       window.electronAPI.getCoordinatesByFile(fileId),
     ]).then(([accel, coordinates]) => {
       if (!active) return
+      const route = buildRoute(coordinates)
       motionRef.current = toMotion(accel)
-      qualitiesRef.current = coordinates.length > 0
-        ? coordinates.map(coordinate => clampQuality(coordinate.quality))
-        : [1]
+      routeRef.current = route
+      qualitiesRef.current = route?.qualities ?? [1]
       playRef.current = { start: performance.now(), idx: 0 }
-      driveReadyRef.current = coordinates.length > 0
-      setDriveReady(coordinates.length > 0)
+      driveReadyRef.current = route !== null
+      setDriveReady(route !== null)
     }).catch(error => {
       console.error('Drive data load failed:', error)
     })
@@ -235,6 +298,8 @@ export default function Scene({ fileId }: { fileId: number | null }) {
     let disposed = false
     let frame = 0
     let previousFrame = performance.now()
+    let lastMapUpdate = 0
+    let lastMapProgress = -1
     let lastDisplayedQuality: RoadQuality = 1
     let vehicleRig: THREE.Group | null = null
     let road: THREE.Group | null = null
@@ -339,12 +404,7 @@ export default function Scene({ fileId }: { fileId: number | null }) {
           })
           variants[1].visible = true
           road.add(root)
-          roadTiles.push({
-            root,
-            variants,
-            logicalIndex: index - Math.floor(ROAD_TILE_COUNT / 2),
-            quality: 1,
-          })
+          roadTiles.push({ root, variants, quality: 1 })
         }
 
         vehicleRig = new THREE.Group()
@@ -398,45 +458,63 @@ export default function Scene({ fileId }: { fileId: number | null }) {
         }
       }
 
+      const route = routeRef.current
       const qualities = qualitiesRef.current
       const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
-      const driveDuration = motionSpan > 0 ? motionSpan : qualities.length * 1500
+      const fallbackDuration = route ? (route.length / ROAD_SPEED) * 1000 : 0
+      const driveDuration = motionSpan > 0 ? motionSpan : fallbackDuration
       const driveElapsed = driveReadyRef.current ? Math.min(elapsedMs, driveDuration) : 0
-      const qualityIndex = motionSpan > 0
-        ? Math.min(Math.floor((playbackTime / motionSpan) * qualities.length), qualities.length - 1)
-        : Math.min(Math.floor(driveElapsed / 1500), qualities.length - 1)
+      const routeProgress = driveDuration > 0 ? THREE.MathUtils.clamp(driveElapsed / driveDuration, 0, 1) : 0
+      const qualityIndex = Math.min(Math.floor(routeProgress * qualities.length), qualities.length - 1)
       const currentQuality = qualities[qualityIndex] ?? 1
       if (driveReadyRef.current && currentQuality !== lastDisplayedQuality) {
         lastDisplayedQuality = currentQuality
         setDisplayedQuality(currentQuality)
       }
 
-      const travelled = (driveElapsed / 1000) * ROAD_SPEED
-      const half = Math.floor(ROAD_TILE_COUNT / 2)
-      if (road) road.visible = driveReadyRef.current
-      roadTiles.forEach((tile, index) => {
-        if (!driveReadyRef.current) tile.logicalIndex = index - half
-        let z = tile.logicalIndex * ROAD_TILE_LENGTH - travelled
-        while (z < -half * ROAD_TILE_LENGTH) {
-          tile.logicalIndex += ROAD_TILE_COUNT
-          z += ROAD_TILE_COUNT * ROAD_TILE_LENGTH
-        }
-        tile.root.position.z = z
+      if (road) road.visible = driveReadyRef.current && route !== null
+      if (road && route) {
+        const currentPoint = route.curve.getPointAt(routeProgress)
+        const currentTangent = route.curve.getTangentAt(routeProgress).normalize()
+        const currentHeading = Math.atan2(currentTangent.x, currentTangent.z)
+        road.rotation.y = -currentHeading
 
-        const totalTiles = Math.max(1, (driveDuration / 1000) * ROAD_SPEED / ROAD_TILE_LENGTH)
-        const sampleIndex = THREE.MathUtils.clamp(
-          Math.floor((tile.logicalIndex / totalTiles) * qualities.length),
-          0,
-          qualities.length - 1,
-        )
-        const quality = qualities[sampleIndex] ?? 1
-        if (quality !== tile.quality || !tile.variants[quality].visible) {
-          tile.quality = quality
-          tile.variants[1].visible = quality === 1
-          tile.variants[2].visible = quality === 2
-          tile.variants[3].visible = quality === 3
+        if (now - lastMapUpdate >= 100 && Math.abs(routeProgress - lastMapProgress) > 0.000001) {
+          positionCallbackRef.current({
+            lat: route.origin.lat + currentPoint.z / 110_540,
+            lon: route.origin.lon + currentPoint.x / route.metersPerLongitudeDegree,
+            bearing: (THREE.MathUtils.radToDeg(currentHeading) + 360) % 360,
+          })
+          lastMapUpdate = now
+          lastMapProgress = routeProgress
         }
-      })
+        const rotatedPoint = currentPoint.clone().applyAxisAngle(Y_AXIS, -currentHeading)
+        road.position.set(-rotatedPoint.x, 0, -rotatedPoint.z)
+
+        const currentDistance = routeProgress * route.length
+        const half = Math.floor(ROAD_TILE_COUNT / 2)
+        roadTiles.forEach((tile, index) => {
+          const tileDistance = currentDistance + (index - half) * ROAD_TILE_SPACING
+          const visible = tileDistance >= 0 && tileDistance <= route.length
+          tile.root.visible = visible
+          if (!visible) return
+
+          const tileProgress = THREE.MathUtils.clamp(tileDistance / route.length, 0, 1)
+          const point = route.curve.getPointAt(tileProgress)
+          const tangent = route.curve.getTangentAt(tileProgress).normalize()
+          tile.root.position.copy(point)
+          tile.root.rotation.y = Math.atan2(tangent.x, tangent.z)
+
+          const sampleIndex = Math.min(Math.floor(tileProgress * qualities.length), qualities.length - 1)
+          const quality = qualities[sampleIndex] ?? 1
+          if (quality !== tile.quality || !tile.variants[quality].visible) {
+            tile.quality = quality
+            tile.variants[1].visible = quality === 1
+            tile.variants[2].visible = quality === 2
+            tile.variants[3].visible = quality === 3
+          }
+        })
+      }
 
       if (vehicleRig) {
         const targetPitch = driveReadyRef.current && motionSample

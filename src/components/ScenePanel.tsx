@@ -1,15 +1,19 @@
 import { useRef, useState } from 'react'
 import Scene from './Scene'
+import type { PlaybackPosition } from '../playback'
 
-export default function ScenePanel({ fileId }: { fileId: number | null }) {
+export default function ScenePanel({ fileId, onPositionChange }: {
+  fileId: number | null
+  onPositionChange: (position: PlaybackPosition | null) => void
+}) {
   const [width, setWidth] = useState(500)
   const dragging = useRef(false)
 
   const onMouseDown = () => {
     dragging.current = true
-    const onMove = (e: MouseEvent) => {
+    const onMove = (event: MouseEvent) => {
       if (!dragging.current) return
-      setWidth(Math.min(Math.max(window.innerWidth - e.clientX, 250), window.innerWidth - 300))
+      setWidth(Math.min(Math.max(window.innerWidth - event.clientX, 250), window.innerWidth - 300))
     }
     const onUp = () => {
       dragging.current = false
@@ -29,7 +33,7 @@ export default function ScenePanel({ fileId }: { fileId: number | null }) {
           cursor: 'col-resize', zIndex: 10, background: 'var(--border)',
         }}
       />
-      <Scene fileId={fileId} />
+      <Scene fileId={fileId} onPositionChange={onPositionChange} />
     </div>
   )
 }
