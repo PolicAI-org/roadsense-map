@@ -420,6 +420,10 @@ ipcMain.handle('get-coordinates', () => {
   `).all()
 })
 
+ipcMain.handle('get-coordinates-by-file', (_event, fileId: number) => {
+  return db.prepare('SELECT lat, lon, quality FROM coordinates WHERE file_id = ? ORDER BY id ASC').all(fileId)
+})
+
 ipcMain.handle('clear-coordinates', () => {
   db.prepare('DELETE FROM coordinates').run()
   db.prepare('DELETE FROM files').run()
