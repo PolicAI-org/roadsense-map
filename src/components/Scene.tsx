@@ -14,8 +14,8 @@ import goodRoadTextureUrl from '../assets/roads/lepa_cesta.jpg'
 import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
 import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 
-type Accel = { t: number; x: number; y: number; z: number }
-type Motion = { t: number; pitch: number; roll: number; bounce: number }
+type PacketData = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }
+type Motion = { t: number; pitch: number; roll: number; yaw: number; bounce: number }
 type RoadQuality = 1 | 2 | 3
 type RoadTile = {
   root: THREE.Group
@@ -40,6 +40,14 @@ const ROAD_TILE_LENGTH = 3.28
 const ROAD_TILE_COUNT = 13
 const ROAD_SPEED = 3.2
 const CAR_BASE_Y = 0.035
+const TRAIL_MAX_POINTS = 600
+const TRAIL_LENGTH = 14
+const TRAIL_REAR_OFFSET = 2.0
+const TRAIL_BASE_Y = 0.06
+const TRAIL_HALF_WIDTH = 0.06
+const TRAIL_Y_GAIN = 4
+const TRAIL_X_GAIN = 2
+const TRAIL_MIN_STEP = 0.04
 
 function clampQuality(value: number): RoadQuality {
   if (value >= 3) return 3
@@ -47,36 +55,43 @@ function clampQuality(value: number): RoadQuality {
   return 1
 }
 
-function toMotion(samples: Accel[]): Motion[] {
-  if (samples.length === 0) return []
+const GYRO_DPS_PER_LSB = 0.00875
+const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
+const ACCEL_MS2_PER_LSB = 0.00098 * 9.81
 
-  const tau = 0.5
-  let gx = samples[0].x
-  let gy = samples[0].y
-  let gz = samples[0].z
-
-  const motion = samples.map((sample, index) => {
-    const dt = index === 0 ? 0 : Math.max(0, sample.t - samples[index - 1].t) / 1000
-    const alpha = dt / (tau + dt)
-    gx += alpha * (sample.x - gx)
-    gy += alpha * (sample.y - gy)
-    gz += alpha * (sample.z - gz)
-
-    return {
-      t: sample.t,
-      roll: Math.atan2(gx, gz),
-      pitch: Math.atan2(-gy, Math.hypot(gx, gz)),
-      bounce: sample.z - gz,
+function toMotion(samples: PacketData[]): Motion[] {
+  const mean = (sensor: 'gyro' | 'accel') => {
+    const m = { x: 0, y: 0, z: 0 }
+    let n = 0
+    for (const s of samples) {
+      if (s.sensor !== sensor) continue
+      m.x += s.x; m.y += s.y; m.z += s.z; n++
     }
-  })
+    if (n) { m.x /= n; m.y /= n; m.z /= n }
+    return m
+  }
+  const gyroBias = mean('gyro')
+  const accelMean = mean('accel')
 
-  const basePitch = motion[0].pitch
-  const baseRoll = motion[0].roll
-  return motion.map(sample => ({
-    ...sample,
-    pitch: sample.pitch - basePitch,
-    roll: sample.roll - baseRoll,
-  }))
+  const out: Motion[] = []
+  let pitch = 0, roll = 0, yaw = 0, bounce = 0
+  let lastGyroT: number | null = null
+
+  for (const s of samples) {
+    if (s.sensor === 'gyro') {
+      if (lastGyroT !== null) {
+        const dt = (s.t - lastGyroT) / 1000
+        pitch += -(s.x - gyroBias.x) * GYRO_RAD_PER_LSB * dt
+        roll  += -(s.y - gyroBias.y) * GYRO_RAD_PER_LSB * dt
+        yaw   +=  (s.z - gyroBias.z) * GYRO_RAD_PER_LSB * dt
+      }
+      lastGyroT = s.t
+    } else {
+      bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
+    }
+    out.push({ t: s.t, pitch, roll, yaw, bounce })
+  }
+  return out
 }
 
 function configureTexture(texture: THREE.Texture, renderer: THREE.WebGLRenderer) {
@@ -210,7 +225,7 @@ export default function Scene({ fileId }: { fileId: number | null }) {
     if (fileId == null) return () => { active = false }
 
     Promise.all([
-      window.electronAPI.getAccel(fileId),
+      window.electronAPI.getMotion(fileId),
       window.electronAPI.getCoordinatesByFile(fileId),
     ]).then(([accel, coordinates]) => {
       if (!active) return
@@ -284,6 +299,35 @@ export default function Scene({ fileId }: { fileId: number | null }) {
     ground.position.y = -0.28
     ground.receiveShadow = true
     scene.add(ground)
+
+    type TrailPoint = { d: number; x: number; y: number; m: number }
+    const trail: TrailPoint[] = []
+    let trailStart = playRef.current.start
+
+    const trailPositions = new Float32Array(TRAIL_MAX_POINTS * 2 * 3)
+    const trailColors = new Float32Array(TRAIL_MAX_POINTS * 2 * 3)
+    const trailGeometry = new THREE.BufferGeometry()
+    trailGeometry.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3).setUsage(THREE.DynamicDrawUsage))
+    trailGeometry.setAttribute('color', new THREE.BufferAttribute(trailColors, 3).setUsage(THREE.DynamicDrawUsage))
+    const trailIndices: number[] = []
+    for (let i = 0; i < TRAIL_MAX_POINTS - 1; i++) {
+      const a = i * 2, b = a + 1, c = a + 2, d = a + 3
+      trailIndices.push(a, b, c, b, d, c)
+    }
+    trailGeometry.setIndex(trailIndices)
+    trailGeometry.setDrawRange(0, 0)
+
+    const trailMesh = new THREE.Mesh(
+      trailGeometry,
+      new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }),
+    )
+    trailMesh.frustumCulled = false
+    trailMesh.visible = false
+    scene.add(trailMesh)
+
+    const trailGood = new THREE.Color(ROAD_COLORS[1])
+    const trailBad = new THREE.Color(ROAD_COLORS[3])
+    const trailTmp = new THREE.Color()
 
     const loadScene = async () => {
       try {
@@ -393,6 +437,7 @@ export default function Scene({ fileId }: { fileId: number | null }) {
             t: targetTime,
             pitch: THREE.MathUtils.lerp(current.pitch, next.pitch, alpha),
             roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
+            yaw: THREE.MathUtils.lerp(current.yaw, next.yaw, alpha),
             bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
           }
         }
@@ -458,6 +503,46 @@ export default function Scene({ fileId }: { fileId: number | null }) {
           0,
         )
       }
+
+      if (playRef.current.start !== trailStart || !driveReadyRef.current) {
+        trail.length = 0
+        trailStart = playRef.current.start
+      }
+
+      if (vehicleRig && driveReadyRef.current) {
+        const last = trail[trail.length - 1]
+        if (!last || travelled - last.d >= TRAIL_MIN_STEP) {
+          const dy = vehicleRig.position.y - CAR_BASE_Y
+          const m = Math.min(1, Math.max(
+            Math.abs(dy) / 0.05,
+            Math.abs(vehicleRig.rotation.x) / 0.12,
+            Math.abs(vehicleRig.rotation.z) / 0.1,
+          ))
+          trail.push({ d: travelled, x: -vehicleRig.rotation.z * TRAIL_X_GAIN, y: TRAIL_BASE_Y + dy * TRAIL_Y_GAIN, m })
+        }
+        while (trail.length > TRAIL_MAX_POINTS || (trail.length > 0 && travelled - trail[0].d > TRAIL_LENGTH)) {
+          trail.shift()
+        }
+      }
+
+      trail.forEach((p, i) => {
+        const z = -TRAIL_REAR_OFFSET - (travelled - p.d)
+        const o = i * 6
+        trailPositions[o]     = p.x - TRAIL_HALF_WIDTH
+        trailPositions[o + 1] = p.y
+        trailPositions[o + 2] = z
+        trailPositions[o + 3] = p.x + TRAIL_HALF_WIDTH
+        trailPositions[o + 4] = p.y
+        trailPositions[o + 5] = z
+        trailTmp.copy(trailGood).lerp(trailBad, p.m)
+        trailColors[o] = trailColors[o + 3] = trailTmp.r
+        trailColors[o + 1] = trailColors[o + 4] = trailTmp.g
+        trailColors[o + 2] = trailColors[o + 5] = trailTmp.b
+      })
+      trailGeometry.attributes.position.needsUpdate = true
+      trailGeometry.attributes.color.needsUpdate = true
+      trailGeometry.setDrawRange(0, Math.max(0, (trail.length - 1) * 6))
+      trailMesh.visible = trail.length > 1
 
       controls.update()
       renderer.render(scene, camera)
