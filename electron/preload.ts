@@ -45,6 +45,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getCoordinates: () =>
     ipcRenderer.invoke('get-coordinates'),
 
+  getCoordinatesByFile: (fileId: number) =>
+    ipcRenderer.invoke('get-coordinates-by-file', fileId) as Promise<{
+      lat: number
+      lon: number
+      quality: number
+    }[]>,
   clearCoordinates: () =>
     ipcRenderer.invoke('clear-coordinates'),
 

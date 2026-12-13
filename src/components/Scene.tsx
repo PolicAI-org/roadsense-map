@@ -1,135 +1,462 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
-import modelUrl from '../assets/car_stolen.obj?url'
+
+import carModelUrl from '../assets/car_stolen.obj?url'
+import carBodyTextureUrl from '../assets/CompactBlue.png'
+import carLightsTextureUrl from '../assets/lights.jpg'
+import carWheelTextureUrl from '../assets/wheel_C_Diffuse.png'
+import goodRoadModelUrl from '../assets/roads/lepa_cesta_V2_3.obj?url'
+import badRoadModelUrl from '../assets/roads/slab_odsek.obj?url'
+import veryBadRoadModelUrl from '../assets/roads/zelo_slab_odsek.obj?url'
+import goodRoadTextureUrl from '../assets/roads/lepa_cesta.jpg'
+import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
+import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 
 type Accel = { t: number; x: number; y: number; z: number }
 type Motion = { t: number; pitch: number; roll: number; bounce: number }
+type RoadQuality = 1 | 2 | 3
+type RoadTile = {
+  root: THREE.Group
+  variants: Record<RoadQuality, THREE.Object3D>
+  logicalIndex: number
+  quality: RoadQuality
+}
+
+const ROAD_LABELS: Record<RoadQuality, string> = {
+  1: 'Lepa cesta',
+  2: 'Slaba cesta',
+  3: 'Zelo slaba cesta',
+}
+
+const ROAD_COLORS: Record<RoadQuality, string> = {
+  1: '#00e676',
+  2: '#ff9d24',
+  3: '#ef4444',
+}
+
+const ROAD_TILE_LENGTH = 3.28
+const ROAD_TILE_COUNT = 13
+const ROAD_SPEED = 3.2
+const CAR_BASE_Y = 0.035
+
+function clampQuality(value: number): RoadQuality {
+  if (value >= 3) return 3
+  if (value >= 2) return 2
+  return 1
+}
 
 function toMotion(samples: Accel[]): Motion[] {
   if (samples.length === 0) return []
-  const tau = 0.5
-  let gx = samples[0].x, gy = samples[0].y, gz = samples[0].z
 
-  return samples.map((s, i) => {
-    const dt = i === 0 ? 0 : (s.t - samples[i - 1].t) / 1000
-    const a = dt / (tau + dt)
-    gx += a * (s.x - gx)
-    gy += a * (s.y - gy)
-    gz += a * (s.z - gz)
+  const tau = 0.5
+  let gx = samples[0].x
+  let gy = samples[0].y
+  let gz = samples[0].z
+
+  const motion = samples.map((sample, index) => {
+    const dt = index === 0 ? 0 : Math.max(0, sample.t - samples[index - 1].t) / 1000
+    const alpha = dt / (tau + dt)
+    gx += alpha * (sample.x - gx)
+    gy += alpha * (sample.y - gy)
+    gz += alpha * (sample.z - gz)
+
     return {
-      t: s.t,
+      t: sample.t,
       roll: Math.atan2(gx, gz),
       pitch: Math.atan2(-gy, Math.hypot(gx, gz)),
-      bounce: s.z - gz,
+      bounce: sample.z - gz,
     }
   })
+
+  const basePitch = motion[0].pitch
+  const baseRoll = motion[0].roll
+  return motion.map(sample => ({
+    ...sample,
+    pitch: sample.pitch - basePitch,
+    roll: sample.roll - baseRoll,
+  }))
 }
 
-function createCheckerFloor(size: number, squares = 20): THREE.Mesh {
-  const canvas = document.createElement('canvas')
-  canvas.width = canvas.height = 2
-  const ctx = canvas.getContext('2d')!
-  ctx.fillStyle = '#cccccc'
-  ctx.fillRect(0, 0, 2, 2)
-  ctx.fillStyle = '#444444'
-  ctx.fillRect(0, 0, 1, 1)
-  ctx.fillRect(1, 1, 1, 1)
+function configureTexture(texture: THREE.Texture, renderer: THREE.WebGLRenderer) {
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.wrapS = THREE.RepeatWrapping
+  texture.wrapT = THREE.RepeatWrapping
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  renderer.initTexture(texture)
+}
 
-  const texture = new THREE.CanvasTexture(canvas)
-  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
-  texture.magFilter = THREE.NearestFilter
-  texture.repeat.set(squares / 2, squares / 2)
+function materialName(material: THREE.Material | THREE.Material[]) {
+  return (Array.isArray(material) ? material[0] : material).name
+}
 
-  const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(size, size),
-    new THREE.MeshStandardMaterial({ map: texture, roughness: 1 }),
-  )
-  floor.rotation.x = -Math.PI / 2
-  return floor
+function prepareRoadModel(model: THREE.Group, texture: THREE.Texture, quality: RoadQuality) {
+  const surface = new THREE.MeshStandardMaterial({
+    map: texture,
+    color: quality === 1 ? 0xffffff : quality === 2 ? 0xe7e2da : 0xd8d1c8,
+    roughness: quality === 1 ? 0.82 : 0.98,
+    metalness: 0,
+  })
+  const underside = new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 1 })
+  const shoulder = new THREE.MeshStandardMaterial({
+    color: quality === 1 ? 0x514b3d : 0x423a31,
+    roughness: 1,
+  })
+  const replacedMaterials = new Set<THREE.Material>()
+
+  model.traverse(object => {
+    if (!(object instanceof THREE.Mesh)) return
+    const oldMaterials = Array.isArray(object.material) ? object.material : [object.material]
+    oldMaterials.forEach(material => replacedMaterials.add(material))
+    const name = materialName(object.material)
+    object.material = name === 'Material.001'
+      ? surface
+      : name === 'Material.002'
+        ? shoulder
+        : underside
+    object.receiveShadow = true
+  })
+  replacedMaterials.forEach(material => material.dispose())
+
+  const box = new THREE.Box3().setFromObject(model)
+  const center = box.getCenter(new THREE.Vector3())
+  model.position.set(-center.x, -box.max.y, -center.z)
+  return model
+}
+
+function prepareCar(
+  car: THREE.Group,
+  bodyTexture: THREE.Texture,
+  lightsTexture: THREE.Texture,
+  wheelTexture: THREE.Texture,
+) {
+  const body = new THREE.MeshStandardMaterial({ map: bodyTexture, roughness: 0.32, metalness: 0.2 })
+  const wheel = new THREE.MeshStandardMaterial({ map: wheelTexture, roughness: 0.72, metalness: 0.08 })
+  const optics = new THREE.MeshStandardMaterial({
+    map: lightsTexture,
+    roughness: 0.25,
+    metalness: 0.15,
+    emissive: 0xffffff,
+    emissiveIntensity: 0.12,
+  })
+  const glass = new THREE.MeshPhysicalMaterial({
+    color: 0x182535,
+    roughness: 0.08,
+    transmission: 0.35,
+    transparent: true,
+    opacity: 0.72,
+  })
+  const replacedMaterials = new Set<THREE.Material>()
+
+  car.traverse(object => {
+    if (!(object instanceof THREE.Mesh)) return
+    const oldMaterials = Array.isArray(object.material) ? object.material : [object.material]
+    oldMaterials.forEach(material => replacedMaterials.add(material))
+    const name = materialName(object.material)
+    object.material = name === 'Body' ? body : name === 'Wheel' ? wheel : name === 'Optics' ? optics : glass
+    object.castShadow = true
+    object.receiveShadow = true
+  })
+  replacedMaterials.forEach(material => material.dispose())
+
+  const box = new THREE.Box3().setFromObject(car)
+  const center = box.getCenter(new THREE.Vector3())
+  car.position.set(-center.x, -box.min.y, -center.z)
+  return car
+}
+
+function disposeScene(scene: THREE.Scene) {
+  const geometries = new Set<THREE.BufferGeometry>()
+  const materials = new Set<THREE.Material>()
+  const textures = new Set<THREE.Texture>()
+
+  scene.traverse(object => {
+    if (!(object instanceof THREE.Mesh)) return
+    geometries.add(object.geometry)
+    const meshMaterials = Array.isArray(object.material) ? object.material : [object.material]
+    meshMaterials.forEach(material => {
+      materials.add(material)
+      Object.values(material).forEach(value => {
+        if (value instanceof THREE.Texture) textures.add(value)
+      })
+    })
+  })
+
+  geometries.forEach(geometry => geometry.dispose())
+  materials.forEach(material => material.dispose())
+  textures.forEach(texture => texture.dispose())
 }
 
 export default function Scene({ fileId }: { fileId: number | null }) {
   const mountRef = useRef<HTMLDivElement>(null)
   const motionRef = useRef<Motion[]>([])
+  const qualitiesRef = useRef<RoadQuality[]>([1])
+  const driveReadyRef = useRef(false)
   const playRef = useRef({ start: performance.now(), idx: 0 })
+  const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
+  const [driveReady, setDriveReady] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
+    let active = true
     motionRef.current = []
-    if (fileId == null) return
-    window.electronAPI.getAccel(fileId).then(samples => {
-      motionRef.current = toMotion(samples)
+    qualitiesRef.current = [1]
+    driveReadyRef.current = false
+    setDriveReady(false)
+    playRef.current = { start: performance.now(), idx: 0 }
+    setDisplayedQuality(1)
+    if (fileId == null) return () => { active = false }
+
+    Promise.all([
+      window.electronAPI.getAccel(fileId),
+      window.electronAPI.getCoordinatesByFile(fileId),
+    ]).then(([accel, coordinates]) => {
+      if (!active) return
+      motionRef.current = toMotion(accel)
+      qualitiesRef.current = coordinates.length > 0
+        ? coordinates.map(coordinate => clampQuality(coordinate.quality))
+        : [1]
       playRef.current = { start: performance.now(), idx: 0 }
+      driveReadyRef.current = coordinates.length > 0
+      setDriveReady(coordinates.length > 0)
+    }).catch(error => {
+      console.error('Drive data load failed:', error)
     })
+
+    return () => { active = false }
   }, [fileId])
 
   useEffect(() => {
-    const el = mountRef.current!
+    const element = mountRef.current
+    if (!element) return
+
+    let disposed = false
+    let frame = 0
+    let previousFrame = performance.now()
+    let lastDisplayedQuality: RoadQuality = 1
+    let vehicleRig: THREE.Group | null = null
+    let road: THREE.Group | null = null
+    const roadTiles: RoadTile[] = []
+
     const scene = new THREE.Scene()
-    const camera = new THREE.PerspectiveCamera(60, el.clientWidth / el.clientHeight, 0.1, 1000)
-    camera.position.set(2, 2, 4)
+    scene.background = new THREE.Color(0x9eb7c9)
+    scene.fog = new THREE.Fog(0x9eb7c9, 14, 34)
+
+    const camera = new THREE.PerspectiveCamera(52, element.clientWidth / element.clientHeight, 0.1, 120)
+    camera.position.set(5.2, 3.1, -7.2)
 
     const renderer = new THREE.WebGLRenderer({ antialias: true })
-    renderer.setPixelRatio(window.devicePixelRatio)
-    renderer.setSize(el.clientWidth, el.clientHeight)
-    el.appendChild(renderer.domElement)
-
-    scene.add(new THREE.AmbientLight(0xffffff, 0.6))
-    const sun = new THREE.DirectionalLight(0xffffff, 2)
-    sun.position.set(5, 10, 5)
-    scene.add(sun)
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setSize(element.clientWidth, element.clientHeight)
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.05
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    element.appendChild(renderer.domElement)
 
     const controls = new OrbitControls(camera, renderer.domElement)
+    controls.enableDamping = true
+    controls.dampingFactor = 0.06
+    controls.target.set(0, 0.65, 1.1)
+    controls.minDistance = 3.5
+    controls.maxDistance = 16
+    controls.maxPolarAngle = Math.PI * 0.48
 
-    let model: THREE.Object3D | null = null
-    let floorRef: THREE.Mesh | null = null
-    new OBJLoader().load(
-      modelUrl,
-      obj => {
-        model = obj
-        scene.add(model)
+    scene.add(new THREE.HemisphereLight(0xe9f5ff, 0x435034, 1.7))
+    const sun = new THREE.DirectionalLight(0xfff5dc, 3.2)
+    sun.position.set(-6, 11, -4)
+    sun.castShadow = true
+    sun.shadow.mapSize.set(2048, 2048)
+    sun.shadow.camera.left = -10
+    sun.shadow.camera.right = 10
+    sun.shadow.camera.top = 12
+    sun.shadow.camera.bottom = -8
+    scene.add(sun)
 
-        const box = new THREE.Box3().setFromObject(model)
-        const center = box.getCenter(new THREE.Vector3())
-        const size = box.getSize(new THREE.Vector3()).length()
-        model.position.sub(center)
-
-        const bottom = new THREE.Box3().setFromObject(model).min.y
-        const floor = createCheckerFloor(size * 4)
-        floor.position.y = bottom
-        scene.add(floor)
-        floorRef = floor
-
-        camera.position.set(size * 0.6, size * 0.6, size * 0.9)
-        controls.update()
-      },
-      undefined,
-      err => console.error('Model load failed:', err),
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(80, 80),
+      new THREE.MeshStandardMaterial({ color: 0x526447, roughness: 1 }),
     )
+    ground.rotation.x = -Math.PI / 2
+    ground.position.y = -0.28
+    ground.receiveShadow = true
+    scene.add(ground)
 
-    let frame = 0
-    let baseY = 0
+    const loadScene = async () => {
+      try {
+        const textureLoader = new THREE.TextureLoader()
+        const objectLoader = new OBJLoader()
+        const [
+          car,
+          goodRoad,
+          badRoad,
+          veryBadRoad,
+          bodyTexture,
+          lightsTexture,
+          wheelTexture,
+          goodTexture,
+          badTexture,
+          veryBadTexture,
+        ] = await Promise.all([
+          objectLoader.loadAsync(carModelUrl),
+          objectLoader.loadAsync(goodRoadModelUrl),
+          objectLoader.loadAsync(badRoadModelUrl),
+          objectLoader.loadAsync(veryBadRoadModelUrl),
+          textureLoader.loadAsync(carBodyTextureUrl),
+          textureLoader.loadAsync(carLightsTextureUrl),
+          textureLoader.loadAsync(carWheelTextureUrl),
+          textureLoader.loadAsync(goodRoadTextureUrl),
+          textureLoader.loadAsync(badRoadTextureUrl),
+          textureLoader.loadAsync(veryBadRoadTextureUrl),
+        ])
 
-    const PITCH_GAIN = 1, ROLL_GAIN = 1
-    const BOUNCE_SCALE = 0.0001
+        if (disposed) return
+        ;[bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture]
+          .forEach(texture => configureTexture(texture, renderer))
+
+        const templates: Record<RoadQuality, THREE.Group> = {
+          1: prepareRoadModel(goodRoad, goodTexture, 1),
+          2: prepareRoadModel(badRoad, badTexture, 2),
+          3: prepareRoadModel(veryBadRoad, veryBadTexture, 3),
+        }
+
+        road = new THREE.Group()
+        road.visible = false
+        scene.add(road)
+        for (let index = 0; index < ROAD_TILE_COUNT; index++) {
+          const root = new THREE.Group()
+          const variants: Record<RoadQuality, THREE.Object3D> = {
+            1: templates[1].clone(true),
+            2: templates[2].clone(true),
+            3: templates[3].clone(true),
+          }
+          Object.values(variants).forEach(variant => {
+            variant.visible = false
+            root.add(variant)
+          })
+          variants[1].visible = true
+          road.add(root)
+          roadTiles.push({
+            root,
+            variants,
+            logicalIndex: index - Math.floor(ROAD_TILE_COUNT / 2),
+            quality: 1,
+          })
+        }
+
+        vehicleRig = new THREE.Group()
+        vehicleRig.position.set(0, CAR_BASE_Y, 0)
+        vehicleRig.add(prepareCar(car, bodyTexture, lightsTexture, wheelTexture))
+        scene.add(vehicleRig)
+        roadTiles.forEach(tile => Object.values(tile.variants).forEach(variant => { variant.visible = true }))
+        renderer.compile(scene, camera)
+        roadTiles.forEach(tile => Object.values(tile.variants).forEach(variant => { variant.visible = false }))
+        setLoading(false)
+      } catch (error) {
+        console.error('3D scene load failed:', error)
+        if (!disposed) {
+          setLoading(false)
+          setLoadError('Modelov ceste ni bilo mogoče naložiti.')
+        }
+      }
+    }
+    void loadScene()
 
     const animate = () => {
       frame = requestAnimationFrame(animate)
+      const now = performance.now()
+      const deltaSeconds = Math.min((now - previousFrame) / 1000, 0.05)
+      previousFrame = now
+      const elapsedMs = now - playRef.current.start
+      const motion = motionRef.current
 
-      const m = motionRef.current
-      if (model && m.length > 1) {
-        const play = playRef.current
-        const span = m[m.length - 1].t - m[0].t
-        const tt = m[0].t + ((performance.now() - play.start) % span)
+      let playbackTime = 0
+      let motionSample: Motion | null = null
+      if (motion.length > 1) {
+        const firstTime = motion[0].t
+        const span = motion[motion.length - 1].t - firstTime
+        if (span > 0) {
+          playbackTime = Math.min(elapsedMs, span)
+          const targetTime = firstTime + playbackTime
+          const play = playRef.current
+          if (targetTime < motion[play.idx].t) play.idx = 0
+          while (play.idx < motion.length - 2 && motion[play.idx + 1].t <= targetTime) play.idx++
 
-        if (tt < m[play.idx].t) play.idx = 0
-        while (play.idx < m.length - 1 && m[play.idx + 1].t <= tt) play.idx++
-        const s = m[play.idx]
+          const current = motion[play.idx]
+          const next = motion[Math.min(play.idx + 1, motion.length - 1)]
+          const interval = Math.max(1, next.t - current.t)
+          const alpha = THREE.MathUtils.clamp((targetTime - current.t) / interval, 0, 1)
+          motionSample = {
+            t: targetTime,
+            pitch: THREE.MathUtils.lerp(current.pitch, next.pitch, alpha),
+            roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
+            bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
+          }
+        }
+      }
 
-        model.position.x += (s.pitch * PITCH_GAIN - model.rotation.x) * 0.2
-        model.position.z += (s.roll * ROLL_GAIN - model.rotation.z) * 0.2
-        model.position.y += (baseY + s.bounce * BOUNCE_SCALE - model.position.y) * 0.3
+      const qualities = qualitiesRef.current
+      const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
+      const driveDuration = motionSpan > 0 ? motionSpan : qualities.length * 1500
+      const driveElapsed = driveReadyRef.current ? Math.min(elapsedMs, driveDuration) : 0
+      const qualityIndex = motionSpan > 0
+        ? Math.min(Math.floor((playbackTime / motionSpan) * qualities.length), qualities.length - 1)
+        : Math.min(Math.floor(driveElapsed / 1500), qualities.length - 1)
+      const currentQuality = qualities[qualityIndex] ?? 1
+      if (driveReadyRef.current && currentQuality !== lastDisplayedQuality) {
+        lastDisplayedQuality = currentQuality
+        setDisplayedQuality(currentQuality)
+      }
+
+      const travelled = (driveElapsed / 1000) * ROAD_SPEED
+      const half = Math.floor(ROAD_TILE_COUNT / 2)
+      if (road) road.visible = driveReadyRef.current
+      roadTiles.forEach((tile, index) => {
+        if (!driveReadyRef.current) tile.logicalIndex = index - half
+        let z = tile.logicalIndex * ROAD_TILE_LENGTH - travelled
+        while (z < -half * ROAD_TILE_LENGTH) {
+          tile.logicalIndex += ROAD_TILE_COUNT
+          z += ROAD_TILE_COUNT * ROAD_TILE_LENGTH
+        }
+        tile.root.position.z = z
+
+        const totalTiles = Math.max(1, (driveDuration / 1000) * ROAD_SPEED / ROAD_TILE_LENGTH)
+        const sampleIndex = THREE.MathUtils.clamp(
+          Math.floor((tile.logicalIndex / totalTiles) * qualities.length),
+          0,
+          qualities.length - 1,
+        )
+        const quality = qualities[sampleIndex] ?? 1
+        if (quality !== tile.quality || !tile.variants[quality].visible) {
+          tile.quality = quality
+          tile.variants[1].visible = quality === 1
+          tile.variants[2].visible = quality === 2
+          tile.variants[3].visible = quality === 3
+        }
+      })
+
+      if (vehicleRig) {
+        const targetPitch = driveReadyRef.current && motionSample
+          ? THREE.MathUtils.clamp(motionSample.pitch * 0.45, -0.12, 0.12)
+          : 0
+        const targetRoll = driveReadyRef.current && motionSample
+          ? THREE.MathUtils.clamp(motionSample.roll * 0.45, -0.1, 0.1)
+          : 0
+        const targetBounce = driveReadyRef.current && motionSample
+          ? THREE.MathUtils.clamp(motionSample.bounce * 0.012, -0.045, 0.06)
+          : 0
+        const damping = 1 - Math.exp(-8 * deltaSeconds)
+
+        vehicleRig.rotation.x = THREE.MathUtils.lerp(vehicleRig.rotation.x, targetPitch, damping)
+        vehicleRig.rotation.z = THREE.MathUtils.lerp(vehicleRig.rotation.z, -targetRoll, damping)
+        vehicleRig.position.set(
+          0,
+          THREE.MathUtils.lerp(vehicleRig.position.y, CAR_BASE_Y + targetBounce, damping),
+          0,
+        )
       }
 
       controls.update()
@@ -138,37 +465,51 @@ export default function Scene({ fileId }: { fileId: number | null }) {
     animate()
 
     const onResize = () => {
-      const w = el.clientWidth
-      const h = el.clientHeight
-      if (w === 0 || h === 0) return
-      camera.aspect = w / h
+      const width = element.clientWidth
+      const height = element.clientHeight
+      if (width === 0 || height === 0) return
+      camera.aspect = width / height
       camera.updateProjectionMatrix()
-      renderer.setSize(w, h)
+      renderer.setSize(width, height)
     }
     const observer = new ResizeObserver(onResize)
-    observer.observe(el)
+    observer.observe(element)
 
     return () => {
+      disposed = true
       cancelAnimationFrame(frame)
       observer.disconnect()
       controls.dispose()
-      model?.traverse(obj => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose()
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
-          mats.forEach(m => m.dispose())
-        }
-      })
-      if (floorRef) {
-        floorRef.geometry.dispose()
-        const mat = floorRef.material as THREE.MeshStandardMaterial
-        mat.map?.dispose()
-        mat.dispose()
-      }
+      disposeScene(scene)
       renderer.dispose()
-      el.removeChild(renderer.domElement)
+      renderer.domElement.remove()
     }
   }, [])
 
-  return <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
+  return (
+    <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
+      {driveReady && <div style={{
+        position: 'absolute', top: 16, left: 16, zIndex: 2,
+        display: 'flex', alignItems: 'center', gap: 8,
+        padding: '7px 11px', borderRadius: 8,
+        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
+        border: '1px solid rgba(255,255,255,0.12)',
+        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
+        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
+      }}>
+        <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
+        {ROAD_LABELS[displayedQuality]}
+      </div>}
+      {(loading || loadError) && (
+        <div style={{
+          position: 'absolute', inset: 0, zIndex: 3,
+          display: 'grid', placeItems: 'center',
+          color: '#d8e6f5', background: 'rgba(6, 11, 22, 0.88)',
+          pointerEvents: 'none', fontSize: 14,
+        }}>
+          {loadError ?? 'Nalagam 3D modele ceste …'}
+        </div>
+      )}
+    </div>
+  )
 }
