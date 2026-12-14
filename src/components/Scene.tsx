@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
@@ -15,13 +15,15 @@ import goodRoadTextureUrl from '../assets/roads/lepa_cesta.jpg'
 import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
 import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 
-
+// ---- tipi ----
 type PacketData = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }
-type Motion = {
-  t: number
-  pitch: number; roll: number; yaw: number; bounce: number
-  rp: number; rr: number; ry: number
+type MotionState = {
+  pitch: number
+  roll: number
+  bounce: number
+  ry: number
 }
+type Motion = MotionState & { t: number }
 type RoadQuality = 1 | 2 | 3
 type Coordinate = { lat: number; lon: number; quality: number; ts: number | null }
 type RouteData = {
@@ -31,7 +33,7 @@ type RouteData = {
   origin: { lat: number; lon: number }
   metersPerLongitudeDegree: number
   times: number[]
-  cum: number[]
+  cumulativeDistance: number[]
 }
 type RoadTile = {
   root: THREE.Group
@@ -39,32 +41,91 @@ type RoadTile = {
   quality: RoadQuality
 }
 type Timeline = { t0: number; duration: number }
+type SpeedSample = { t: number; v: number }
 
+// ---- konstante ----
+const ROAD_QUALITIES: RoadQuality[] = [1, 2, 3]
 const ROAD_LABELS: Record<RoadQuality, string> = {
   1: 'Lepa cesta',
   2: 'Slaba cesta',
   3: 'Zelo slaba cesta',
 }
-
 const ROAD_COLORS: Record<RoadQuality, string> = {
   1: '#00e676',
   2: '#ff9d24',
   3: '#ef4444',
 }
 
+// cesta
 const ROAD_TILE_SPACING = 3
 const ROAD_TILE_COUNT = 13
 const ROAD_SPEED = 3.2
+const METERS_PER_LATITUDE_DEGREE = 110_540
+const METERS_PER_LONGITUDE_DEGREE_AT_EQUATOR = 111_320
+
+// karoserija avtomobila
 const CAR_BASE_Y = 0.035
-const TRAIL_MAX_POINTS = 600
-const TRAIL_LENGTH = 14
-const TRAIL_REAR_OFFSET = 2.0
-const TRAIL_BASE_Y = 0.06
-const TRAIL_HALF_WIDTH = 0.06
-const TRAIL_Y_GAIN = 4
-const TRAIL_X_GAIN = 2
-const TRAIL_MIN_STEP = 0.04
+const CAR_MAX_PITCH = 0.12
+const CAR_MAX_ROLL = 0.1
+const CAR_BOUNCE_GAIN = 0.02
+const CAR_BOUNCE_MIN = -0.045
+const CAR_BOUNCE_MAX = 0.06
+
+// krmiljenje
+const STEER_CURVATURE_SPAN = 2
+const STEER_MAX = THREE.MathUtils.degToRad(35)
+
+// puščica smeri
+const ARROW_HEIGHT_ABOVE_CAR = 0.35
+const ARROW_LOOKAHEAD_S = 1.5
+const ARROW_MAX_YAW = THREE.MathUtils.degToRad(70)
+
+// sledi koles
+const WHEEL_TRAIL_LENGTH = 15 // Koliko metrov trace-a za avtom
+const WHEEL_TRAIL_STEP = 0.05
+const WHEEL_TRAIL_MAX_POINTS = Math.ceil(WHEEL_TRAIL_LENGTH / WHEEL_TRAIL_STEP) + 2
+const WHEEL_TRAIL_HALF_WIDTH = 0.05
+const WHEEL_TRAIL_LIFT = 0.03
+const WHEEL_TRAIL_Y_GAIN = 8 // pretiravana intenziteta trace-a
+const WHEEL_TRAIL_FULL_DEVIATION = 0.03 // koliko do spremembe barve
+const TRAIL_GOOD_COLOR = new THREE.Color(ROAD_COLORS[1])
+const TRAIL_BAD_COLOR = new THREE.Color(ROAD_COLORS[3])
+
+// senzorji
+const GYRO_DPS_PER_LSB = 0.0175
+const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
+const ACCEL_MS2_PER_LSB = 0.000061 * 9.81
+const TILT_DECAY_S = 1.0
+
+// ostalo
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
+
+const OVERLAY_BOX: CSSProperties = {
+  position: 'absolute', left: 16, zIndex: 2,
+  padding: '7px 11px', borderRadius: 8,
+  color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
+  border: '1px solid rgba(255,255,255,0.12)',
+  boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
+  pointerEvents: 'none', fontSize: 13, fontWeight: 600,
+}
+
+// ---- pomožne funkcije ----
+function lastIndexAtOrBefore(count: number, keyAt: (index: number) => number, value: number): number {
+  let lo = -1, hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (keyAt(mid) <= value) lo = mid; else hi = mid - 1
+  }
+  return lo
+}
+
+function headingOf(direction: THREE.Vector3): number {
+  return Math.atan2(direction.x, direction.z)
+}
+
+function byQuality<T>(make: (quality: RoadQuality) => T): Record<RoadQuality, T> {
+  return { 1: make(1), 2: make(2), 3: make(3) }
+}
 
 function clampQuality(value: number): RoadQuality {
   if (value >= 3) return 3
@@ -72,48 +133,39 @@ function clampQuality(value: number): RoadQuality {
   return 1
 }
 
-/** Fills missing timestamps by interpolating between known ones and makes them monotonic. Returns [] if unusable. */
+// ---- pot in časovnica predvajanja ----
 function fillTimes(raw: (number | null)[]): number[] {
-  const known: number[] = []
-  raw.forEach((t, i) => { if (t !== null && Number.isFinite(t)) known.push(i) })
+  const known = raw.flatMap((t, i) => (t !== null && Number.isFinite(t) ? [{ i, t }] : []))
   if (known.length < 2) return []
 
-  const out = new Array<number>(raw.length)
-  let k = 0
-  for (let i = 0; i < raw.length; i++) {
-    if (known[k] === i) { out[i] = raw[i] as number; k++; continue }
-    const prev = known[k - 1]
-    const next = known[k]
-    if (prev === undefined) out[i] = raw[next] as number
-    else if (next === undefined) out[i] = raw[prev] as number
-    else {
-      const a = raw[prev] as number
-      const b = raw[next] as number
-      out[i] = a + (b - a) * ((i - prev) / (next - prev))
-    }
-  }
+  let next = 0 
+  const out = raw.map((_, i) => {
+    while (next < known.length && known[next].i < i) next++
+    if (next === known.length) return known[known.length - 1].t
+    const after = known[next]
+    if (after.i === i || next === 0) return after.t
+    const before = known[next - 1]
+    return before.t + (after.t - before.t) * ((i - before.i) / (after.i - before.i))
+  })
   for (let i = 1; i < out.length; i++) out[i] = Math.max(out[i], out[i - 1])
   return out[out.length - 1] > out[0] ? out : []
 }
 
 function buildRoute(coordinates: Coordinate[]): RouteData | null {
-  const valid = coordinates.filter(point => (
-    Number.isFinite(point.lat) && Number.isFinite(point.lon)
-  ))
+  const valid = coordinates.filter(point => Number.isFinite(point.lat) && Number.isFinite(point.lon))
   if (valid.length < 2) return null
 
   const origin = valid[0]
-  const latitudeRadians = origin.lat * Math.PI / 180
-  const metersPerLongitudeDegree = 111_320 * Math.cos(latitudeRadians)
+  const metersPerLongitudeDegree = METERS_PER_LONGITUDE_DEGREE_AT_EQUATOR * Math.cos(origin.lat * Math.PI / 180)
   const points: THREE.Vector3[] = []
   const qualities: RoadQuality[] = []
   const rawTimes: (number | null)[] = []
 
   valid.forEach(point => {
     const local = new THREE.Vector3(
-      (point.lon - origin.lon) * metersPerLongitudeDegree,
+      -(point.lon - origin.lon) * metersPerLongitudeDegree,
       0,
-      (point.lat - origin.lat) * 110_540,
+      (point.lat - origin.lat) * METERS_PER_LATITUDE_DEGREE,
     )
     const previous = points[points.length - 1]
     if (previous && previous.distanceToSquared(local) < 0.25) return
@@ -141,42 +193,36 @@ function buildRoute(coordinates: Coordinate[]): RouteData | null {
   const divisions = curve.arcLengthDivisions
   const lengths = curve.getLengths(divisions)
   const lastIndex = smoothed.length - 1
-  const cum = smoothed.map((_, i) => {
-    const pos = (i / lastIndex) * divisions
-    const lo = Math.floor(pos)
+  const cumulativeDistance = smoothed.map((_, i) => {
+    const position = (i / lastIndex) * divisions
+    const lo = Math.floor(position)
     const hi = Math.min(lo + 1, divisions)
-    return lengths[lo] + (lengths[hi] - lengths[lo]) * (pos - lo)
+    return lengths[lo] + (lengths[hi] - lengths[lo]) * (position - lo)
   })
 
   return {
     curve, length, qualities, origin, metersPerLongitudeDegree,
     times: fillTimes(rawTimes),
-    cum,
+    cumulativeDistance,
   }
 }
 
 function routeProgressAt(route: RouteData, time: number): number {
-  const { times, cum, length } = route
+  const { times, cumulativeDistance, length } = route
   const last = times.length - 1
   if (time <= times[0]) return 0
   if (time >= times[last]) return 1
-  let lo = 0, hi = last
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1
-    if (times[mid] <= time) lo = mid; else hi = mid
-  }
+  const lo = lastIndexAtOrBefore(times.length, i => times[i], time)
+  const hi = lo + 1
   const span = times[hi] - times[lo]
   const f = span > 0 ? (time - times[lo]) / span : 0
-  return (cum[lo] + (cum[hi] - cum[lo]) * f) / length
+  return (cumulativeDistance[lo] + (cumulativeDistance[hi] - cumulativeDistance[lo]) * f) / length
 }
 
 function qualityIndexAt(route: RouteData, distance: number): number {
-  const { cum } = route
-  let lo = 0, hi = cum.length - 1
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1
-    if (cum[mid] <= distance) lo = mid; else hi = mid
-  }
+  const { cumulativeDistance: cum } = route
+  const lo = THREE.MathUtils.clamp(lastIndexAtOrBefore(cum.length, i => cum[i], distance), 0, cum.length - 2)
+  const hi = lo + 1
   return distance - cum[lo] > cum[hi] - distance ? hi : lo
 }
 
@@ -191,12 +237,43 @@ function buildTimeline(motion: Motion[], route: RouteData | null): Timeline {
     t1 = Math.max(t1, route.times[route.times.length - 1])
   }
   if (t1 > t0) return { t0, duration: t1 - t0 }
-  return { t0: 0, duration: route ? (route.length / ROAD_SPEED) * 1000 : 0 } //fallback na konstantno hitrost, če ni timestamp-ov
+  return { t0: 0, duration: route ? (route.length / ROAD_SPEED) * 1000 : 0 }
 }
 
-const GYRO_DPS_PER_LSB = 0.00875
-const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
-const ACCEL_MS2_PER_LSB = 0.00098 * 9.81
+function progressAtTime(route: RouteData, timeline: Timeline, time: number): number {
+  if (route.times.length > 1) return routeProgressAt(route, time)
+  return timeline.duration > 0 ? THREE.MathUtils.clamp((time - timeline.t0) / timeline.duration, 0, 1) : 0
+}
+
+function gpsSpeedAt(samples: SpeedSample[], time: number): number {
+  const index = lastIndexAtOrBefore(samples.length, i => samples[i].t, time)
+  return samples[Math.max(0, index)].v
+}
+
+function speedKmhAt(route: RouteData, timeline: Timeline, gpsSpeed: SpeedSample[], time: number): number {
+  if (gpsSpeed.length > 0) return gpsSpeedAt(gpsSpeed, time) * 3.6
+
+  const halfWindow = 500
+  const ta = Math.max(timeline.t0, time - halfWindow)
+  const tb = Math.min(timeline.t0 + timeline.duration, time + halfWindow)
+  if (tb <= ta) return 0
+  const meters = (progressAtTime(route, timeline, tb) - progressAtTime(route, timeline, ta)) * route.length
+  return meters / ((tb - ta) / 1000) * 3.6
+}
+
+function routeCurvatureAt(route: RouteData, progress: number): number {
+  const span = Math.min(STEER_CURVATURE_SPAN, route.length / 4) / route.length
+  const progressA = Math.max(0, progress - span)
+  const progressB = Math.min(1, progress + span)
+  const headingChange = THREE.MathUtils.euclideanModulo(
+    headingOf(route.curve.getTangentAt(progressB)) - headingOf(route.curve.getTangentAt(progressA)) + Math.PI,
+    Math.PI * 2,
+  ) - Math.PI
+  const distance = (progressB - progressA) * route.length
+  return distance > 0 ? headingChange / distance : 0
+}
+
+// ---- senzorji ----
 
 function toMotion(samples: PacketData[]): Motion[] {
   const mean = (sensor: 'gyro' | 'accel') => {
@@ -213,29 +290,39 @@ function toMotion(samples: PacketData[]): Motion[] {
   const accelMean = mean('accel')
 
   const out: Motion[] = []
-  let rp = 0, rr = 0, ry = 0
-  let pitch = 0, roll = 0, yaw = 0, bounce = 0
+  let pitch = 0, roll = 0, bounce = 0, ry = 0
   let lastGyroT: number | null = null
 
   for (const s of samples) {
     if (s.sensor === 'gyro') {
-      rp = -s.x * GYRO_DPS_PER_LSB
-      rr = -s.y * GYRO_DPS_PER_LSB
-      ry =  s.z * GYRO_DPS_PER_LSB
+      ry = (s.z - gyroBias.z) * GYRO_DPS_PER_LSB
       if (lastGyroT !== null) {
-        const dt = (s.t - lastGyroT) / 1000
-        pitch += -(s.x - gyroBias.x) * GYRO_RAD_PER_LSB * dt
-        roll  += -(s.y - gyroBias.y) * GYRO_RAD_PER_LSB * dt
-        yaw   +=  (s.z - gyroBias.z) * GYRO_RAD_PER_LSB * dt
+        const dt = Math.max(0, (s.t - lastGyroT) / 1000)
+        const leak = Math.exp(-dt / TILT_DECAY_S)
+        pitch = pitch * leak + (s.y - gyroBias.y) * GYRO_RAD_PER_LSB * dt
+        roll = roll * leak + (s.x - gyroBias.x) * GYRO_RAD_PER_LSB * dt
       }
       lastGyroT = s.t
     } else {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
     }
-    out.push({ t: s.t, pitch, roll, yaw, bounce, rp, rr, ry })
+    out.push({ t: s.t, pitch, roll, bounce, ry })
   }
   return out
 }
+
+function sampleMotion(motion: Motion[], play: { idx: number }, time: number): MotionState {
+  if (time < motion[play.idx].t) play.idx = 0
+  while (play.idx < motion.length - 2 && motion[play.idx + 1].t <= time) play.idx++
+
+  const current = motion[play.idx]
+  const next = motion[Math.min(play.idx + 1, motion.length - 1)]
+  const alpha = THREE.MathUtils.clamp((time - current.t) / Math.max(1, next.t - current.t), 0, 1)
+  const lerp = (key: keyof MotionState) => THREE.MathUtils.lerp(current[key], next[key], alpha)
+  return { pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'), ry: lerp('ry') }
+}
+
+// ---- 3D modeli ----
 
 function configureTexture(texture: THREE.Texture, renderer: THREE.WebGLRenderer) {
   texture.colorSpace = THREE.SRGBColorSpace
@@ -245,8 +332,19 @@ function configureTexture(texture: THREE.Texture, renderer: THREE.WebGLRenderer)
   renderer.initTexture(texture)
 }
 
-function materialName(material: THREE.Material | THREE.Material[]) {
-  return (Array.isArray(material) ? material[0] : material).name
+function replaceMaterials(model: THREE.Object3D, pick: (name: string) => THREE.Material) {
+  const originals = new Set<THREE.Material>()
+  model.traverse(object => {
+    if (!(object instanceof THREE.Mesh)) return
+    const materials: THREE.Material[] = Array.isArray(object.material) ? object.material : [object.material]
+    materials.forEach(material => originals.add(material))
+    object.material = pick(materials[0].name)
+  })
+  originals.forEach(material => material.dispose())
+}
+
+function forEachMesh(model: THREE.Object3D, visit: (mesh: THREE.Mesh) => void) {
+  model.traverse(object => { if (object instanceof THREE.Mesh) visit(object) })
 }
 
 function prepareRoadModel(model: THREE.Group, texture: THREE.Texture, quality: RoadQuality) {
@@ -257,25 +355,9 @@ function prepareRoadModel(model: THREE.Group, texture: THREE.Texture, quality: R
     metalness: 0,
   })
   const underside = new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 1 })
-  const shoulder = new THREE.MeshStandardMaterial({
-    color: quality === 1 ? 0x514b3d : 0x423a31,
-    roughness: 1,
-  })
-  const replacedMaterials = new Set<THREE.Material>()
-
-  model.traverse(object => {
-    if (!(object instanceof THREE.Mesh)) return
-    const oldMaterials = Array.isArray(object.material) ? object.material : [object.material]
-    oldMaterials.forEach(material => replacedMaterials.add(material))
-    const name = materialName(object.material)
-    object.material = name === 'Material.001'
-      ? surface
-      : name === 'Material.002'
-        ? shoulder
-        : underside
-    object.receiveShadow = true
-  })
-  replacedMaterials.forEach(material => material.dispose())
+  const shoulder = new THREE.MeshStandardMaterial({ color: quality === 1 ? 0x514b3d : 0x423a31, roughness: 1 })
+  replaceMaterials(model, name => (name === 'Material.001' ? surface : name === 'Material.002' ? shoulder : underside))
+  forEachMesh(model, mesh => { mesh.receiveShadow = true })
 
   const box = new THREE.Box3().setFromObject(model)
   const center = box.getCenter(new THREE.Vector3())
@@ -283,45 +365,86 @@ function prepareRoadModel(model: THREE.Group, texture: THREE.Texture, quality: R
   return model
 }
 
+type CarModel = {
+  car: THREE.Group
+  wheels: THREE.Mesh[]
+  wheelRadius: number
+  rearAxleZ: number
+  wheelbase: number
+  frontWheels: { mesh: THREE.Mesh; x: number }[]
+}
+
 function prepareCar(
   car: THREE.Group,
   bodyTexture: THREE.Texture,
   lightsTexture: THREE.Texture,
   wheelTexture: THREE.Texture,
-) {
+): CarModel {
   const body = new THREE.MeshStandardMaterial({ map: bodyTexture, roughness: 0.32, metalness: 0.2 })
   const wheel = new THREE.MeshStandardMaterial({ map: wheelTexture, roughness: 0.72, metalness: 0.08 })
   const optics = new THREE.MeshStandardMaterial({
-    map: lightsTexture,
-    roughness: 0.25,
-    metalness: 0.15,
-    emissive: 0xffffff,
-    emissiveIntensity: 0.12,
+    map: lightsTexture, roughness: 0.25, metalness: 0.15, emissive: 0xffffff, emissiveIntensity: 0.12,
   })
   const glass = new THREE.MeshPhysicalMaterial({
-    color: 0x182535,
-    roughness: 0.08,
-    transmission: 0.35,
-    transparent: true,
-    opacity: 0.72,
+    color: 0x182535, roughness: 0.08, transmission: 0.35, transparent: true, opacity: 0.72,
   })
-  const replacedMaterials = new Set<THREE.Material>()
+  replaceMaterials(car, name => (name === 'Body' ? body : name === 'Wheel' ? wheel : name === 'Optics' ? optics : glass))
 
-  car.traverse(object => {
-    if (!(object instanceof THREE.Mesh)) return
-    const oldMaterials = Array.isArray(object.material) ? object.material : [object.material]
-    oldMaterials.forEach(material => replacedMaterials.add(material))
-    const name = materialName(object.material)
-    object.material = name === 'Body' ? body : name === 'Wheel' ? wheel : name === 'Optics' ? optics : glass
-    object.castShadow = true
-    object.receiveShadow = true
+  const wheels: THREE.Mesh[] = []
+  forEachMesh(car, mesh => {
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    if (mesh.name.startsWith('Wheel')) wheels.push(mesh)
   })
-  replacedMaterials.forEach(material => material.dispose())
+
+  let wheelRadius = 0
+  wheels.forEach(mesh => {
+    mesh.geometry.computeBoundingBox()
+    const wheelBox = mesh.geometry.boundingBox as THREE.Box3
+    const hub = wheelBox.getCenter(new THREE.Vector3())
+    mesh.geometry.translate(-hub.x, -hub.y, -hub.z)
+    mesh.position.add(hub)
+    wheelRadius = Math.max(wheelRadius, (wheelBox.max.y - wheelBox.min.y) / 2)
+  })
 
   const box = new THREE.Box3().setFromObject(car)
   const center = box.getCenter(new THREE.Vector3())
   car.position.set(-center.x, -box.min.y, -center.z)
-  return car
+
+  const hubZ = wheels.map(mesh => mesh.position.z + car.position.z)
+  const rearAxleZ = Math.min(...hubZ)
+  const wheelbase = Math.max(...hubZ) - rearAxleZ
+  const frontWheels = wheels
+    .filter((_, index) => hubZ[index] > rearAxleZ + wheelbase / 2)
+    .map(mesh => {
+      mesh.rotation.order = 'YXZ'
+      return { mesh, x: mesh.position.x + car.position.x }
+    })
+
+  return { car, wheels, wheelRadius, rearAxleZ, wheelbase, frontWheels }
+}
+
+function createDirectionArrow(): THREE.Group {
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xffc83d, emissive: 0xffa000, emissiveIntensity: 0.45, roughness: 0.5,
+  })
+  const shaftLength = 1.2
+  const headLength = 0.45
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, shaftLength, 16), material)
+  shaft.rotation.x = Math.PI / 2
+  shaft.position.z = -0.2
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.2, headLength, 24), material)
+  head.rotation.x = Math.PI / 2
+  head.position.z = shaft.position.z + shaftLength / 2 + headLength / 2
+  const arrow = new THREE.Group()
+  arrow.add(shaft, head)
+  arrow.visible = false
+  return arrow
+}
+
+function setTileQuality(tile: RoadTile, quality: RoadQuality) {
+  tile.quality = quality
+  ROAD_QUALITIES.forEach(q => { tile.variants[q].visible = q === quality })
 }
 
 function disposeScene(scene: THREE.Scene) {
@@ -329,10 +452,9 @@ function disposeScene(scene: THREE.Scene) {
   const materials = new Set<THREE.Material>()
   const textures = new Set<THREE.Texture>()
 
-  scene.traverse(object => {
-    if (!(object instanceof THREE.Mesh)) return
-    geometries.add(object.geometry)
-    const meshMaterials = Array.isArray(object.material) ? object.material : [object.material]
+  forEachMesh(scene, mesh => {
+    geometries.add(mesh.geometry)
+    const meshMaterials: THREE.Material[] = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
     meshMaterials.forEach(material => {
       materials.add(material)
       Object.values(material).forEach(value => {
@@ -346,22 +468,106 @@ function disposeScene(scene: THREE.Scene) {
   textures.forEach(texture => texture.dispose())
 }
 
+// ---- sledi koles ----
+
+type WheelTrailPoint = { x: number; y: number; z: number; deviation: number; along: number }
+type WheelTrail = {
+  wheel: THREE.Object3D
+  restY: number
+  points: WheelTrailPoint[]
+  mesh: THREE.Mesh
+}
+
+function createWheelTrail(wheel: THREE.Object3D, restY: number): WheelTrail {
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(
+    new Float32Array(WHEEL_TRAIL_MAX_POINTS * 2 * 3), 3).setUsage(THREE.DynamicDrawUsage))
+  geometry.setAttribute('color', new THREE.BufferAttribute(
+    new Float32Array(WHEEL_TRAIL_MAX_POINTS * 2 * 4), 4).setUsage(THREE.DynamicDrawUsage))
+  const indices: number[] = []
+  for (let i = 0; i < WHEEL_TRAIL_MAX_POINTS - 1; i++) {
+    const a = i * 2
+    indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+  }
+  geometry.setIndex(indices)
+  geometry.setDrawRange(0, 0)
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  }))
+  mesh.frustumCulled = false
+  return { wheel, restY, points: [], mesh }
+}
+
+function resetWheelTrail(trail: WheelTrail) {
+  trail.points.length = 0
+  trail.mesh.geometry.setDrawRange(0, 0)
+}
+
+const wheelHub = new THREE.Vector3()
+const trailColor = new THREE.Color()
+
+function updateWheelTrail(trail: WheelTrail, road: THREE.Object3D, wheelRadius: number) {
+  const { points } = trail
+  trail.wheel.getWorldPosition(wheelHub)
+  const deviation = wheelHub.y - wheelRadius - trail.restY
+  road.worldToLocal(wheelHub)
+
+  const last = points[points.length - 1] as WheelTrailPoint | undefined
+  const step = last ? Math.hypot(wheelHub.x - last.x, wheelHub.z - last.z) : 0
+  if (last && step < WHEEL_TRAIL_STEP) return
+
+  const y = Math.max(0.005, WHEEL_TRAIL_LIFT + deviation * WHEEL_TRAIL_Y_GAIN)
+  points.push({ x: wheelHub.x, y, z: wheelHub.z, deviation, along: last ? last.along + step : 0 })
+  const head = points[points.length - 1].along
+  while (points.length > WHEEL_TRAIL_MAX_POINTS || head - points[0].along > WHEEL_TRAIL_LENGTH) points.shift()
+
+  const geometry = trail.mesh.geometry
+  const positions = geometry.attributes.position.array as Float32Array
+  const colors = geometry.attributes.color.array as Float32Array
+  points.forEach((p, i) => {
+    const before = points[Math.max(0, i - 1)]
+    const after = points[Math.min(points.length - 1, i + 1)]
+    const dx = after.x - before.x
+    const dz = after.z - before.z
+    const length = Math.hypot(dx, dz) || 1
+    const sideX = (-dz / length) * WHEEL_TRAIL_HALF_WIDTH
+    const sideZ = (dx / length) * WHEEL_TRAIL_HALF_WIDTH
+    const o = i * 6
+    positions[o] = p.x - sideX; positions[o + 1] = p.y; positions[o + 2] = p.z - sideZ
+    positions[o + 3] = p.x + sideX; positions[o + 4] = p.y; positions[o + 5] = p.z + sideZ
+
+    trailColor.copy(TRAIL_GOOD_COLOR)
+      .lerp(TRAIL_BAD_COLOR, Math.min(1, Math.abs(p.deviation) / WHEEL_TRAIL_FULL_DEVIATION))
+    const alpha = 0.9 * THREE.MathUtils.clamp(1 - (head - p.along) / WHEEL_TRAIL_LENGTH, 0, 1)
+    const c = i * 8
+    colors[c] = colors[c + 4] = trailColor.r
+    colors[c + 1] = colors[c + 5] = trailColor.g
+    colors[c + 2] = colors[c + 6] = trailColor.b
+    colors[c + 3] = colors[c + 7] = alpha
+  })
+  geometry.attributes.position.needsUpdate = true
+  geometry.attributes.color.needsUpdate = true
+  geometry.setDrawRange(0, Math.max(0, points.length - 1) * 6)
+}
+
+// ---- komponenta ----
+
 export default function Scene({ fileId, onPositionChange }: {
   fileId: number | null
   onPositionChange: (position: PlaybackPosition | null) => void
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
+  const readoutRef = useRef<HTMLDivElement>(null)
   const motionRef = useRef<Motion[]>([])
+  const gpsSpeedRef = useRef<SpeedSample[]>([])
   const timelineRef = useRef<Timeline>({ t0: 0, duration: 0 })
   const routeRef = useRef<RouteData | null>(null)
-  const driveReadyRef = useRef(false)
   const positionCallbackRef = useRef(onPositionChange)
   const playRef = useRef({ start: performance.now(), idx: 0 })
   const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
   const [driveReady, setDriveReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const readoutRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     positionCallbackRef.current = onPositionChange
@@ -370,9 +576,9 @@ export default function Scene({ fileId, onPositionChange }: {
   useEffect(() => {
     let active = true
     motionRef.current = []
+    gpsSpeedRef.current = []
     routeRef.current = null
     timelineRef.current = { t0: 0, duration: 0 }
-    driveReadyRef.current = false
     positionCallbackRef.current(null)
     setDriveReady(false)
     playRef.current = { start: performance.now(), idx: 0 }
@@ -382,15 +588,16 @@ export default function Scene({ fileId, onPositionChange }: {
     Promise.all([
       window.electronAPI.getMotion(fileId),
       window.electronAPI.getCoordinatesByFile(fileId),
-    ]).then(([accel, coordinates]) => {
+      window.electronAPI.getGpsSpeed(fileId),
+    ]).then(([packets, coordinates, gpsSpeed]) => {
       if (!active) return
       const route = buildRoute(coordinates)
-      const motion = toMotion(accel)
+      const motion = toMotion(packets)
       motionRef.current = motion
+      gpsSpeedRef.current = gpsSpeed
       routeRef.current = route
       timelineRef.current = buildTimeline(motion, route)
       playRef.current = { start: performance.now(), idx: 0 }
-      driveReadyRef.current = route !== null
       setDriveReady(route !== null)
     }).catch(error => {
       console.error('Drive data load failed:', error)
@@ -403,17 +610,7 @@ export default function Scene({ fileId, onPositionChange }: {
     const element = mountRef.current
     if (!element) return
 
-    let disposed = false
-    let frame = 0
-    let previousFrame = performance.now()
-    let lastMapUpdate = 0
-    let lastMapProgress = -1
-    let lastDisplayedQuality: RoadQuality = 1
-    let smoothedSpeed = 0
-    let vehicleRig: THREE.Group | null = null
-    let road: THREE.Group | null = null
-    const roadTiles: RoadTile[] = []
-
+    // ---- postavitev scene ----
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x9eb7c9)
     scene.fog = new THREE.Fog(0x9eb7c9, 14, 34)
@@ -459,50 +656,39 @@ export default function Scene({ fileId, onPositionChange }: {
     ground.receiveShadow = true
     scene.add(ground)
 
-    type TrailPoint = { d: number; x: number; y: number; m: number }
-    const trail: TrailPoint[] = []
-    let trailStart = playRef.current.start
+    const road = new THREE.Group()
+    road.visible = false
+    scene.add(road)
+    const roadTiles: RoadTile[] = []
 
-    const trailPositions = new Float32Array(TRAIL_MAX_POINTS * 2 * 3)
-    const trailColors = new Float32Array(TRAIL_MAX_POINTS * 2 * 3)
-    const trailGeometry = new THREE.BufferGeometry()
-    trailGeometry.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3).setUsage(THREE.DynamicDrawUsage))
-    trailGeometry.setAttribute('color', new THREE.BufferAttribute(trailColors, 3).setUsage(THREE.DynamicDrawUsage))
-    const trailIndices: number[] = []
-    for (let i = 0; i < TRAIL_MAX_POINTS - 1; i++) {
-      const a = i * 2, b = a + 1, c = a + 2, d = a + 3
-      trailIndices.push(a, b, c, b, d, c)
-    }
-    trailGeometry.setIndex(trailIndices)
-    trailGeometry.setDrawRange(0, 0)
+    const vehicleRig = new THREE.Group()
+    vehicleRig.position.y = CAR_BASE_Y
+    scene.add(vehicleRig)
+    const directionArrow = createDirectionArrow()
+    vehicleRig.add(directionArrow)
 
-    const trailMesh = new THREE.Mesh(
-      trailGeometry,
-      new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }),
-    )
-    trailMesh.frustumCulled = false
-    trailMesh.visible = false
-    scene.add(trailMesh)
+    let carModel: CarModel | null = null
+    let wheelTrails: WheelTrail[] = []
 
-    const trailGood = new THREE.Color(ROAD_COLORS[1])
-    const trailBad = new THREE.Color(ROAD_COLORS[3])
-    const trailTmp = new THREE.Color()
+    // ---- stanje med sličicami ----
+    let disposed = false
+    let frame = 0
+    let previousFrame = performance.now()
+    let lastMapUpdate = 0
+    let lastMapProgress = -1
+    let lastDisplayedQuality: RoadQuality = 1
+    let smoothedSpeed = 0
+    let wheelAngle = 0
+    let steerCurvature = 0
+    let wheelTrailStart = playRef.current.start
 
     const loadScene = async () => {
       try {
         const textureLoader = new THREE.TextureLoader()
         const objectLoader = new OBJLoader()
         const [
-          car,
-          goodRoad,
-          badRoad,
-          veryBadRoad,
-          bodyTexture,
-          lightsTexture,
-          wheelTexture,
-          goodTexture,
-          badTexture,
-          veryBadTexture,
+          car, goodRoad, badRoad, veryBadRoad,
+          bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture,
         ] = await Promise.all([
           objectLoader.loadAsync(carModelUrl),
           objectLoader.loadAsync(goodRoadModelUrl),
@@ -520,38 +706,32 @@ export default function Scene({ fileId, onPositionChange }: {
         ;[bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture]
           .forEach(texture => configureTexture(texture, renderer))
 
-        const templates: Record<RoadQuality, THREE.Group> = {
-          1: prepareRoadModel(goodRoad, goodTexture, 1),
-          2: prepareRoadModel(badRoad, badTexture, 2),
-          3: prepareRoadModel(veryBadRoad, veryBadTexture, 3),
-        }
-
-        road = new THREE.Group()
-        road.visible = false
-        scene.add(road)
+        const roadModels = { 1: goodRoad, 2: badRoad, 3: veryBadRoad }
+        const roadTextures = { 1: goodTexture, 2: badTexture, 3: veryBadTexture }
+        const templates = byQuality(quality => prepareRoadModel(roadModels[quality], roadTextures[quality], quality))
         for (let index = 0; index < ROAD_TILE_COUNT; index++) {
           const root = new THREE.Group()
-          const variants: Record<RoadQuality, THREE.Object3D> = {
-            1: templates[1].clone(true),
-            2: templates[2].clone(true),
-            3: templates[3].clone(true),
-          }
-          Object.values(variants).forEach(variant => {
-            variant.visible = false
-            root.add(variant)
-          })
-          variants[1].visible = true
+          const variants = byQuality(quality => templates[quality].clone(true))
+          ROAD_QUALITIES.forEach(quality => root.add(variants[quality]))
+          const tile: RoadTile = { root, variants, quality: 1 }
+          setTileQuality(tile, 1)
           road.add(root)
-          roadTiles.push({ root, variants, quality: 1 })
+          roadTiles.push(tile)
         }
 
-        vehicleRig = new THREE.Group()
-        vehicleRig.position.set(0, CAR_BASE_Y, 0)
-        vehicleRig.add(prepareCar(car, bodyTexture, lightsTexture, wheelTexture))
-        scene.add(vehicleRig)
-        roadTiles.forEach(tile => Object.values(tile.variants).forEach(variant => { variant.visible = true }))
+        carModel = prepareCar(car, bodyTexture, lightsTexture, wheelTexture)
+        const carTop = new THREE.Box3().setFromObject(carModel.car).max.y
+        directionArrow.position.set(0, carTop + ARROW_HEIGHT_ABOVE_CAR, 0)
+        vehicleRig.add(carModel.car)
+
+        const { car: carGroup, wheelRadius } = carModel
+        wheelTrails = carModel.wheels.map(wheel =>
+          createWheelTrail(wheel, CAR_BASE_Y + carGroup.position.y + wheel.position.y - wheelRadius))
+        wheelTrails.forEach(trail => road.add(trail.mesh))
+
+        roadTiles.forEach(tile => ROAD_QUALITIES.forEach(quality => { tile.variants[quality].visible = true }))
         renderer.compile(scene, camera)
-        roadTiles.forEach(tile => Object.values(tile.variants).forEach(variant => { variant.visible = false }))
+        roadTiles.forEach(tile => setTileQuality(tile, tile.quality))
         setLoading(false)
       } catch (error) {
         console.error('3D scene load failed:', error)
@@ -563,188 +743,127 @@ export default function Scene({ fileId, onPositionChange }: {
     }
     void loadScene()
 
+    // ---- koraki vsake sličice ----
+
+    function placeRoad(route: RouteData, progress: number, now: number) {
+      const point = route.curve.getPointAt(progress)
+      const heading = headingOf(route.curve.getTangentAt(progress))
+      road.rotation.y = -heading
+      road.position.copy(point).applyAxisAngle(Y_AXIS, -heading).negate()
+      road.position.z += carModel?.rearAxleZ ?? 0
+
+      if (now - lastMapUpdate >= 100 && Math.abs(progress - lastMapProgress) > 0.000001) {
+        positionCallbackRef.current({
+          lat: route.origin.lat + point.z / METERS_PER_LATITUDE_DEGREE,
+          lon: route.origin.lon - point.x / route.metersPerLongitudeDegree,
+          bearing: (360 - THREE.MathUtils.radToDeg(heading)) % 360,
+        })
+        lastMapUpdate = now
+        lastMapProgress = progress
+      }
+    }
+
+    function updateRoadTiles(route: RouteData, distance: number) {
+      const half = Math.floor(ROAD_TILE_COUNT / 2)
+      roadTiles.forEach((tile, index) => {
+        const tileDistance = distance + (index - half) * ROAD_TILE_SPACING
+        tile.root.visible = tileDistance >= 0 && tileDistance <= route.length
+        if (!tile.root.visible) return
+
+        const tileProgress = THREE.MathUtils.clamp(tileDistance / route.length, 0, 1)
+        tile.root.position.copy(route.curve.getPointAt(tileProgress))
+        tile.root.rotation.y = headingOf(route.curve.getTangentAt(tileProgress))
+
+        const quality = route.qualities[qualityIndexAt(route, tileDistance)] ?? 1
+        if (quality !== tile.quality) setTileQuality(tile, quality)
+      })
+    }
+
+    function updateVehicleBody(motion: MotionState | null, deltaSeconds: number) {
+      const targetPitch = motion ? THREE.MathUtils.clamp(motion.pitch, -CAR_MAX_PITCH, CAR_MAX_PITCH) : 0
+      const targetRoll = motion ? THREE.MathUtils.clamp(motion.roll, -CAR_MAX_ROLL, CAR_MAX_ROLL) : 0
+      const targetBounce = motion
+        ? THREE.MathUtils.clamp(motion.bounce * CAR_BOUNCE_GAIN, CAR_BOUNCE_MIN, CAR_BOUNCE_MAX)
+        : 0
+      vehicleRig.rotation.x = THREE.MathUtils.damp(vehicleRig.rotation.x, -targetPitch, 8, deltaSeconds)
+      vehicleRig.rotation.z = THREE.MathUtils.damp(vehicleRig.rotation.z, targetRoll, 8, deltaSeconds)
+      vehicleRig.position.y = THREE.MathUtils.damp(vehicleRig.position.y, CAR_BASE_Y + targetBounce, 8, deltaSeconds)
+    }
+
+    function updateWheels(car: CarModel, ready: boolean, deltaSeconds: number) {
+      wheelAngle = (wheelAngle - (smoothedSpeed / 3.6) / car.wheelRadius * deltaSeconds) % (Math.PI * 2)
+      car.wheels.forEach(wheel => { wheel.rotation.x = wheelAngle })
+
+      const k = ready ? steerCurvature : 0
+      car.frontWheels.forEach(({ mesh, x }) => {
+        const angle = Math.atan2(car.wheelbase * k, 1 - x * k)
+        mesh.rotation.y = THREE.MathUtils.clamp(angle, -STEER_MAX, STEER_MAX)
+      })
+    }
+
+    function updateWheelTrails(car: CarModel, ready: boolean) {
+      if (playRef.current.start !== wheelTrailStart || !ready) {
+        wheelTrailStart = playRef.current.start
+        wheelTrails.forEach(resetWheelTrail)
+      }
+      if (!ready) return
+      road.updateMatrixWorld()
+      vehicleRig.updateMatrixWorld()
+      wheelTrails.forEach(trail => updateWheelTrail(trail, road, car.wheelRadius))
+    }
+
+    function updateDirectionArrow(motion: MotionState | null, deltaSeconds: number) {
+      directionArrow.visible = carModel !== null && motion !== null
+      const targetYaw = motion
+        ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(motion.ry) * ARROW_LOOKAHEAD_S, -ARROW_MAX_YAW, ARROW_MAX_YAW)
+        : 0
+      directionArrow.rotation.y = THREE.MathUtils.damp(directionArrow.rotation.y, targetYaw, 6, deltaSeconds)
+    }
+
     const animate = () => {
       frame = requestAnimationFrame(animate)
       const now = performance.now()
       const deltaSeconds = Math.min((now - previousFrame) / 1000, 0.05)
       previousFrame = now
 
-      const ready = driveReadyRef.current
       const route = routeRef.current
+      const ready = route !== null
       const motion = motionRef.current
-      const { t0, duration } = timelineRef.current
+      const timeline = timelineRef.current
 
-      // absolute packet time: the same clock for motion and coordinate packets
       const elapsedMs = Math.max(0, now - playRef.current.start)
-      const playbackTime = t0 + Math.min(elapsedMs, duration)
+      const playbackTime = timeline.t0 + Math.min(elapsedMs, timeline.duration)
+      const motionSample = ready && motion.length > 1 ? sampleMotion(motion, playRef.current, playbackTime) : null
 
-      let motionSample: Motion | null = null
-      if (ready && motion.length > 1) {
-        const play = playRef.current
-        if (playbackTime < motion[play.idx].t) play.idx = 0
-        while (play.idx < motion.length - 2 && motion[play.idx + 1].t <= playbackTime) play.idx++
+      road.visible = ready
+      if (route) {
+        const progress = progressAtTime(route, timeline, playbackTime)
+        const travelled = progress * route.length
+        smoothedSpeed = THREE.MathUtils.damp(
+          smoothedSpeed, speedKmhAt(route, timeline, gpsSpeedRef.current, playbackTime), 6, deltaSeconds)
+        steerCurvature = THREE.MathUtils.damp(steerCurvature, routeCurvatureAt(route, progress), 4, deltaSeconds)
 
-        const current = motion[play.idx]
-        const next = motion[Math.min(play.idx + 1, motion.length - 1)]
-        const interval = Math.max(1, next.t - current.t)
-        const alpha = THREE.MathUtils.clamp((playbackTime - current.t) / interval, 0, 1)
-        motionSample = {
-          t: playbackTime,
-          pitch: THREE.MathUtils.lerp(current.pitch, next.pitch, alpha),
-          roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
-          yaw: THREE.MathUtils.lerp(current.yaw, next.yaw, alpha),
-          bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
-          rp: THREE.MathUtils.lerp(current.rp, next.rp, alpha),
-          rr: THREE.MathUtils.lerp(current.rr, next.rr, alpha),
-          ry: THREE.MathUtils.lerp(current.ry, next.ry, alpha),
+        const quality = route.qualities[qualityIndexAt(route, travelled)] ?? 1
+        if (quality !== lastDisplayedQuality) {
+          lastDisplayedQuality = quality
+          setDisplayedQuality(quality)
         }
-      }
-
-      const progressAtTime = (time: number) => {
-        if (!route) return 0
-        if (route.times.length > 1) return routeProgressAt(route, time)
-        return duration > 0 ? THREE.MathUtils.clamp((time - t0) / duration, 0, 1) : 0
-      }
-      let routeProgress = 0
-      let speedKmh = 0
-      if (ready && route) {
-        routeProgress = progressAtTime(playbackTime)
-        // speed = distance covered over a +-0.5 s window of packet time (smooths the jumps between GPS fixes)
-        const halfWindow = 500
-        const ta = Math.max(t0, playbackTime - halfWindow)
-        const tb = Math.min(t0 + duration, playbackTime + halfWindow)
-        if (tb > ta) {
-          const metersPerSecond = (progressAtTime(tb) - progressAtTime(ta)) * route.length / ((tb - ta) / 1000)
-          speedKmh = metersPerSecond * 3.6
-        }
-      }
-      smoothedSpeed += (speedKmh - smoothedSpeed) * (1 - Math.exp(-6 * deltaSeconds))
-      const travelled = route ? routeProgress * route.length : 0
-      const currentQuality: RoadQuality = ready && route
-        ? route.qualities[qualityIndexAt(route, travelled)] ?? 1
-        : 1
-      if (ready && currentQuality !== lastDisplayedQuality) {
-        lastDisplayedQuality = currentQuality
-        setDisplayedQuality(currentQuality)
-      }
-
-      if (road) road.visible = ready && route !== null
-      if (road && route) {
-        const currentPoint = route.curve.getPointAt(routeProgress)
-        const currentTangent = route.curve.getTangentAt(routeProgress).normalize()
-        const currentHeading = Math.atan2(currentTangent.x, currentTangent.z)
-        road.rotation.y = -currentHeading
-
-        if (now - lastMapUpdate >= 100 && Math.abs(routeProgress - lastMapProgress) > 0.000001) {
-          positionCallbackRef.current({
-            lat: route.origin.lat + currentPoint.z / 110_540,
-            lon: route.origin.lon + currentPoint.x / route.metersPerLongitudeDegree,
-            bearing: (THREE.MathUtils.radToDeg(currentHeading) + 360) % 360,
-          })
-          lastMapUpdate = now
-          lastMapProgress = routeProgress
-        }
-        const rotatedPoint = currentPoint.clone().applyAxisAngle(Y_AXIS, -currentHeading)
-        road.position.set(-rotatedPoint.x, 0, -rotatedPoint.z)
-
-        const currentDistance = routeProgress * route.length
-        const half = Math.floor(ROAD_TILE_COUNT / 2)
-        roadTiles.forEach((tile, index) => {
-          const tileDistance = currentDistance + (index - half) * ROAD_TILE_SPACING
-          const visible = tileDistance >= 0 && tileDistance <= route.length
-          tile.root.visible = visible
-          if (!visible) return
-
-          const tileProgress = THREE.MathUtils.clamp(tileDistance / route.length, 0, 1)
-          const point = route.curve.getPointAt(tileProgress)
-          const tangent = route.curve.getTangentAt(tileProgress).normalize()
-          tile.root.position.copy(point)
-          tile.root.rotation.y = Math.atan2(tangent.x, tangent.z)
-
-          const quality = route.qualities[qualityIndexAt(route, tileDistance)] ?? 1
-          if (quality !== tile.quality || !tile.variants[quality].visible) {
-            tile.quality = quality
-            tile.variants[1].visible = quality === 1
-            tile.variants[2].visible = quality === 2
-            tile.variants[3].visible = quality === 3
-          }
-        })
+        placeRoad(route, progress, now)
+        updateRoadTiles(route, travelled)
+      } else {
+        smoothedSpeed = THREE.MathUtils.damp(smoothedSpeed, 0, 6, deltaSeconds)
       }
 
       if (readoutRef.current) {
-        if (ready && motionSample) {
-          const deg = (rad: number) => (rad * 180 / Math.PI).toFixed(1)
-          const rate = (v: number) => v.toFixed(1)
-          readoutRef.current.textContent =
-            `Nagib: ${deg(motionSample.pitch)}°   ${rate(motionSample.rp)} °/s\n` +
-            `Prečni nagib: ${deg(motionSample.roll)}°   ${rate(motionSample.rr)} °/s\n` +
-            `Smer: ${deg(motionSample.yaw)}°   ${rate(motionSample.ry)} °/s\n` +
-            `Hitrost: ${smoothedSpeed.toFixed(1)} km/h`
-        } else {
-          readoutRef.current.textContent = ''
-        }
+        readoutRef.current.textContent = motionSample ? `Hitrost: ${smoothedSpeed.toFixed(1)} km/h` : ''
       }
 
-      if (vehicleRig) {
-        const targetPitch = ready && motionSample
-          ? THREE.MathUtils.clamp(motionSample.pitch * 0.45, -0.12, 0.12)
-          : 0
-        const targetRoll = ready && motionSample
-          ? THREE.MathUtils.clamp(motionSample.roll * 0.45, -0.1, 0.1)
-          : 0
-        const targetBounce = ready && motionSample
-          ? THREE.MathUtils.clamp(motionSample.bounce * 0.012, -0.045, 0.06)
-          : 0
-        const damping = 1 - Math.exp(-8 * deltaSeconds)
-
-        vehicleRig.rotation.x = THREE.MathUtils.lerp(vehicleRig.rotation.x, targetPitch, damping)
-        vehicleRig.rotation.z = THREE.MathUtils.lerp(vehicleRig.rotation.z, -targetRoll, damping)
-        vehicleRig.position.set(
-          0,
-          THREE.MathUtils.lerp(vehicleRig.position.y, CAR_BASE_Y + targetBounce, damping),
-          0,
-        )
+      updateVehicleBody(motionSample, deltaSeconds)
+      if (carModel) {
+        updateWheels(carModel, ready, deltaSeconds)
+        updateWheelTrails(carModel, ready)
       }
-
-      if (playRef.current.start !== trailStart || !ready) {
-        trail.length = 0
-        trailStart = playRef.current.start
-      }
-
-      if (vehicleRig && ready) {
-        const last = trail[trail.length - 1]
-        if (!last || travelled - last.d >= TRAIL_MIN_STEP) {
-          const dy = vehicleRig.position.y - CAR_BASE_Y
-          const m = Math.min(1, Math.max(
-            Math.abs(dy) / 0.05,
-            Math.abs(vehicleRig.rotation.x) / 0.12,
-            Math.abs(vehicleRig.rotation.z) / 0.1,
-          ))
-          trail.push({ d: travelled, x: -vehicleRig.rotation.z * TRAIL_X_GAIN, y: TRAIL_BASE_Y + dy * TRAIL_Y_GAIN, m })
-        }
-        while (trail.length > TRAIL_MAX_POINTS || (trail.length > 0 && travelled - trail[0].d > TRAIL_LENGTH)) {
-          trail.shift()
-        }
-      }
-
-      trail.forEach((p, i) => {
-        const z = -TRAIL_REAR_OFFSET - (travelled - p.d)
-        const o = i * 6
-        trailPositions[o]     = p.x - TRAIL_HALF_WIDTH
-        trailPositions[o + 1] = p.y
-        trailPositions[o + 2] = z
-        trailPositions[o + 3] = p.x + TRAIL_HALF_WIDTH
-        trailPositions[o + 4] = p.y
-        trailPositions[o + 5] = z
-        trailTmp.copy(trailGood).lerp(trailBad, p.m)
-        trailColors[o] = trailColors[o + 3] = trailTmp.r
-        trailColors[o + 1] = trailColors[o + 4] = trailTmp.g
-        trailColors[o + 2] = trailColors[o + 5] = trailTmp.b
-      })
-      trailGeometry.attributes.position.needsUpdate = true
-      trailGeometry.attributes.color.needsUpdate = true
-      trailGeometry.setDrawRange(0, Math.max(0, (trail.length - 1) * 6))
-      trailMesh.visible = trail.length > 1
+      updateDirectionArrow(motionSample, deltaSeconds)
 
       controls.update()
       renderer.render(scene, camera)
@@ -775,28 +894,15 @@ export default function Scene({ fileId, onPositionChange }: {
 
   return (
     <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-      {driveReady && <div style={{
-        position: 'absolute', top: 16, left: 16, zIndex: 2,
-        display: 'flex', alignItems: 'center', gap: 8,
-        padding: '7px 11px', borderRadius: 8,
-        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
-        border: '1px solid rgba(255,255,255,0.12)',
-        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
-        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
-      }}>
-        <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
-        {ROAD_LABELS[displayedQuality]}
-      </div>}
-      {driveReady && <div ref={readoutRef} style={{
-        position: 'absolute', top: 56, left: 16, zIndex: 2,
-        padding: '7px 11px', borderRadius: 8,
-        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
-        border: '1px solid rgba(255,255,255,0.12)',
-        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
-        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
-        fontVariantNumeric: 'tabular-nums', lineHeight: 1.5,
-        whiteSpace: 'pre',
-      }} />}
+      {driveReady && (
+        <div style={{ ...OVERLAY_BOX, top: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
+          {ROAD_LABELS[displayedQuality]}
+        </div>
+      )}
+      {driveReady && (
+        <div ref={readoutRef} style={{ ...OVERLAY_BOX, top: 56, fontVariantNumeric: 'tabular-nums' }} />
+      )}
       {(loading || loadError) && (
         <div style={{
           position: 'absolute', inset: 0, zIndex: 3,

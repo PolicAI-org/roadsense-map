@@ -672,3 +672,16 @@ ipcMain.handle('get-motion', (_event, fileId: number) => {
     ORDER BY unix_ts_ms, id
   `).all(fileId)
 })
+
+// GPS speed is repeated on every packet until the next fix, so only the rows where it changes are returned
+ipcMain.handle('get-gps-speed', (_event, fileId: number) => {
+  return db.prepare(`
+    SELECT t, v FROM (
+      SELECT unix_ts_ms AS t, speed_ms AS v,
+             LAG(speed_ms) OVER (ORDER BY unix_ts_ms, id) AS prev
+      FROM packets
+      WHERE file_id = ? AND speed_ms IS NOT NULL AND is_stale = 0
+    )
+    WHERE prev IS NULL OR v != prev
+  `).all(fileId)
+})

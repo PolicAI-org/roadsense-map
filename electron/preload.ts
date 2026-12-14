@@ -82,6 +82,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getMotion: (fileId: number) =>
     ipcRenderer.invoke('get-motion', fileId) as Promise<MotionSample[]>,
 
+  getGpsSpeed: (fileId: number) =>
+    ipcRenderer.invoke('get-gps-speed', fileId) as Promise<{ t: number; v: number }[]>,
+
   getCoordinatesByFile: (fileId: number) => 
     ipcRenderer.invoke('get-coordinates-by-file', fileId) as Promise<{ lat: number; lon: number; quality: number; ts: number | null }[]>
 });
