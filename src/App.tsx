@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react'
+import { useRef, useCallback, useState } from 'react'
 import { ArrowLeftRight } from 'lucide-react'
 import Map from './Map'
 import Sidebar from './components/Sidebar'
 import ScenePanel from './components/ScenePanel'
+import type { PlaybackPosition } from './playback'
 
 const PIP_MARGIN = 16
 const PIP_MIN_W = 240
@@ -15,10 +16,15 @@ export default function App() {
   type Bounds = [[number, number], [number, number]]
   const [boundsToFit, setBoundsToFit] = useState<Bounds | null>(null)
   const [visibleFileIds, setVisibleFileIds] = useState<number[]>([])
+  const [playbackPosition, setPlaybackPosition] = useState<PlaybackPosition | null>(null)
 
   const [swapped, setSwapped] = useState(false)
   const [pip, setPip] = useState({ w: 420, h: 300 })
   const areaRef = useRef<HTMLDivElement>(null)
+
+  const handlePlaybackPosition = useCallback((position: PlaybackPosition | null) => {
+    setPlaybackPosition(position)
+  }, [])
 
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -82,12 +88,17 @@ export default function App() {
 
       <div ref={areaRef} style={{ position: 'relative', flex: 1, minWidth: 0, height: '100vh' }}>
         <div style={swapped ? pipStyle : fullStyle}>
-          <Map refreshKey={refreshKey} visibleFileIds={visibleFileIds} boundsToFit={boundsToFit} />
+          <Map
+            refreshKey={refreshKey}
+            visibleFileIds={visibleFileIds}
+            boundsToFit={boundsToFit}
+            playbackPosition={playbackPosition}
+          />
           {swapped && pipControls}
         </div>
 
         <div style={swapped ? fullStyle : pipStyle}>
-          <ScenePanel fileId={selectedFileId} />
+          <ScenePanel fileId={selectedFileId} onPositionChange={handlePlaybackPosition} />
           {!swapped && pipControls}
         </div>
       </div>
