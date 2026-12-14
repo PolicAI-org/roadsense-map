@@ -27,6 +27,7 @@ declare global {
       getSectionStats: (fileId: number) => SectionData[]
       exportFile: (fileId: number) => ExportResult
       getMotion: (fileId: number) => Promise<MotionSample[]>
+      getCoordinatesByFile: (fileId: number) => Promise<{ lat: number; lon: number; quality: number; ts: number | null }[]>
     }
   }
 }

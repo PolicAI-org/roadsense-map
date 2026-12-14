@@ -61,4 +61,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_packets_file_id ON packets(file_id);
 `);
 
+try { 
+  db.exec('ALTER TABLE coordinates ADD COLUMN ts INTEGER') 
+} catch {}
+
 export default db;

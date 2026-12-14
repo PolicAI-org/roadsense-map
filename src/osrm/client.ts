@@ -97,5 +97,9 @@ export async function snapToRoad(points: GpsPoint[]): Promise<SnappedPoint[]> {
     }
   }
 
-  return indexMap.map(i => snappedUnique[i]);
+  return indexMap.map((i, k) => ({
+    ...snappedUnique[i],
+    timestamp: points[k].timestamp,
+    quality: points[k].quality,
+  }));
 }

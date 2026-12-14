@@ -11,6 +11,7 @@ export interface ResultRow {
   lon: number;
   quality: number;
   snapped: boolean;
+  timestamp: number
 }
 
 let modelLoaded = false;
@@ -52,7 +53,13 @@ async function processParsed(
 
   return snapped
     .filter(p => p.snapped)
-    .map(p => ({ lat: p.lat, lon: p.lon, quality: p.quality, snapped: p.snapped }));
+    .map(p => ({
+      lat: p.lat,
+      lon: p.lon,
+      quality: p.quality,
+      snapped: p.snapped,
+      timestamp: p.timestamp,
+    }));
 }
 
 export async function processFile(csvPath: string, modelPath?: string): Promise<ResultRow[]> {

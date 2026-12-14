@@ -44,13 +44,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   getCoordinates: () =>
     ipcRenderer.invoke('get-coordinates'),
-
-  getCoordinatesByFile: (fileId: number) =>
-    ipcRenderer.invoke('get-coordinates-by-file', fileId) as Promise<{
-      lat: number
-      lon: number
-      quality: number
-    }[]>,
     
   clearCoordinates: () =>
     ipcRenderer.invoke('clear-coordinates'),
@@ -88,6 +81,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   getMotion: (fileId: number) =>
     ipcRenderer.invoke('get-motion', fileId) as Promise<MotionSample[]>,
+
+  getCoordinatesByFile: (fileId: number) => 
+    ipcRenderer.invoke('get-coordinates-by-file', fileId) as Promise<{ lat: number; lon: number; quality: number; ts: number | null }[]>
 });
 
 type MotionSample = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }

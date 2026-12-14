@@ -23,19 +23,22 @@ type Motion = {
   rp: number; rr: number; ry: number
 }
 type RoadQuality = 1 | 2 | 3
-type Coordinate = { lat: number; lon: number; quality: number }
+type Coordinate = { lat: number; lon: number; quality: number; ts: number | null }
 type RouteData = {
   curve: THREE.CatmullRomCurve3
   length: number
   qualities: RoadQuality[]
   origin: { lat: number; lon: number }
   metersPerLongitudeDegree: number
+  times: number[]
+  cum: number[]
 }
 type RoadTile = {
   root: THREE.Group
   variants: Record<RoadQuality, THREE.Object3D>
   quality: RoadQuality
 }
+type Timeline = { t0: number; duration: number }
 
 const ROAD_LABELS: Record<RoadQuality, string> = {
   1: 'Lepa cesta',
@@ -69,6 +72,30 @@ function clampQuality(value: number): RoadQuality {
   return 1
 }
 
+/** Fills missing timestamps by interpolating between known ones and makes them monotonic. Returns [] if unusable. */
+function fillTimes(raw: (number | null)[]): number[] {
+  const known: number[] = []
+  raw.forEach((t, i) => { if (t !== null && Number.isFinite(t)) known.push(i) })
+  if (known.length < 2) return []
+
+  const out = new Array<number>(raw.length)
+  let k = 0
+  for (let i = 0; i < raw.length; i++) {
+    if (known[k] === i) { out[i] = raw[i] as number; k++; continue }
+    const prev = known[k - 1]
+    const next = known[k]
+    if (prev === undefined) out[i] = raw[next] as number
+    else if (next === undefined) out[i] = raw[prev] as number
+    else {
+      const a = raw[prev] as number
+      const b = raw[next] as number
+      out[i] = a + (b - a) * ((i - prev) / (next - prev))
+    }
+  }
+  for (let i = 1; i < out.length; i++) out[i] = Math.max(out[i], out[i - 1])
+  return out[out.length - 1] > out[0] ? out : []
+}
+
 function buildRoute(coordinates: Coordinate[]): RouteData | null {
   const valid = coordinates.filter(point => (
     Number.isFinite(point.lat) && Number.isFinite(point.lon)
@@ -80,6 +107,7 @@ function buildRoute(coordinates: Coordinate[]): RouteData | null {
   const metersPerLongitudeDegree = 111_320 * Math.cos(latitudeRadians)
   const points: THREE.Vector3[] = []
   const qualities: RoadQuality[] = []
+  const rawTimes: (number | null)[] = []
 
   valid.forEach(point => {
     const local = new THREE.Vector3(
@@ -91,6 +119,7 @@ function buildRoute(coordinates: Coordinate[]): RouteData | null {
     if (previous && previous.distanceToSquared(local) < 0.25) return
     points.push(local)
     qualities.push(clampQuality(point.quality))
+    rawTimes.push(point.ts)
   })
   if (points.length < 2) return null
 
@@ -104,12 +133,65 @@ function buildRoute(coordinates: Coordinate[]): RouteData | null {
   })
 
   const curve = new THREE.CatmullRomCurve3(smoothed, false, 'centripetal', 0.35)
-  curve.arcLengthDivisions = Math.min(5000, Math.max(200, smoothed.length * 4))
+  curve.arcLengthDivisions = Math.min(10_000, Math.max(400, smoothed.length * 8))
   curve.updateArcLengths()
   const length = curve.getLength()
-  return length >= 1
-    ? { curve, length, qualities, origin, metersPerLongitudeDegree }
-    : null
+  if (length < 1) return null
+
+  const divisions = curve.arcLengthDivisions
+  const lengths = curve.getLengths(divisions)
+  const lastIndex = smoothed.length - 1
+  const cum = smoothed.map((_, i) => {
+    const pos = (i / lastIndex) * divisions
+    const lo = Math.floor(pos)
+    const hi = Math.min(lo + 1, divisions)
+    return lengths[lo] + (lengths[hi] - lengths[lo]) * (pos - lo)
+  })
+
+  return {
+    curve, length, qualities, origin, metersPerLongitudeDegree,
+    times: fillTimes(rawTimes),
+    cum,
+  }
+}
+
+function routeProgressAt(route: RouteData, time: number): number {
+  const { times, cum, length } = route
+  const last = times.length - 1
+  if (time <= times[0]) return 0
+  if (time >= times[last]) return 1
+  let lo = 0, hi = last
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (times[mid] <= time) lo = mid; else hi = mid
+  }
+  const span = times[hi] - times[lo]
+  const f = span > 0 ? (time - times[lo]) / span : 0
+  return (cum[lo] + (cum[hi] - cum[lo]) * f) / length
+}
+
+function qualityIndexAt(route: RouteData, distance: number): number {
+  const { cum } = route
+  let lo = 0, hi = cum.length - 1
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (cum[mid] <= distance) lo = mid; else hi = mid
+  }
+  return distance - cum[lo] > cum[hi] - distance ? hi : lo
+}
+
+function buildTimeline(motion: Motion[], route: RouteData | null): Timeline {
+  let t0 = Infinity, t1 = -Infinity
+  if (motion.length > 1) {
+    t0 = motion[0].t
+    t1 = motion[motion.length - 1].t
+  }
+  if (route && route.times.length > 1) {
+    t0 = Math.min(t0, route.times[0])
+    t1 = Math.max(t1, route.times[route.times.length - 1])
+  }
+  if (t1 > t0) return { t0, duration: t1 - t0 }
+  return { t0: 0, duration: route ? (route.length / ROAD_SPEED) * 1000 : 0 } //fallback na konstantno hitrost, če ni timestamp-ov
 }
 
 const GYRO_DPS_PER_LSB = 0.00875
@@ -270,7 +352,7 @@ export default function Scene({ fileId, onPositionChange }: {
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   const motionRef = useRef<Motion[]>([])
-  const qualitiesRef = useRef<RoadQuality[]>([1])
+  const timelineRef = useRef<Timeline>({ t0: 0, duration: 0 })
   const routeRef = useRef<RouteData | null>(null)
   const driveReadyRef = useRef(false)
   const positionCallbackRef = useRef(onPositionChange)
@@ -288,8 +370,8 @@ export default function Scene({ fileId, onPositionChange }: {
   useEffect(() => {
     let active = true
     motionRef.current = []
-    qualitiesRef.current = [1]
     routeRef.current = null
+    timelineRef.current = { t0: 0, duration: 0 }
     driveReadyRef.current = false
     positionCallbackRef.current(null)
     setDriveReady(false)
@@ -303,9 +385,10 @@ export default function Scene({ fileId, onPositionChange }: {
     ]).then(([accel, coordinates]) => {
       if (!active) return
       const route = buildRoute(coordinates)
-      motionRef.current = toMotion(accel)
+      const motion = toMotion(accel)
+      motionRef.current = motion
       routeRef.current = route
-      qualitiesRef.current = route?.qualities ?? [1]
+      timelineRef.current = buildTimeline(motion, route)
       playRef.current = { start: performance.now(), idx: 0 }
       driveReadyRef.current = route !== null
       setDriveReady(route !== null)
@@ -326,6 +409,7 @@ export default function Scene({ fileId, onPositionChange }: {
     let lastMapUpdate = 0
     let lastMapProgress = -1
     let lastDisplayedQuality: RoadQuality = 1
+    let smoothedSpeed = 0
     let vehicleRig: THREE.Group | null = null
     let road: THREE.Group | null = null
     const roadTiles: RoadTile[] = []
@@ -484,54 +568,67 @@ export default function Scene({ fileId, onPositionChange }: {
       const now = performance.now()
       const deltaSeconds = Math.min((now - previousFrame) / 1000, 0.05)
       previousFrame = now
-      const elapsedMs = now - playRef.current.start
+
+      const ready = driveReadyRef.current
+      const route = routeRef.current
       const motion = motionRef.current
+      const { t0, duration } = timelineRef.current
 
-      let playbackTime = 0
+      // absolute packet time: the same clock for motion and coordinate packets
+      const elapsedMs = Math.max(0, now - playRef.current.start)
+      const playbackTime = t0 + Math.min(elapsedMs, duration)
+
       let motionSample: Motion | null = null
-      if (motion.length > 1) {
-        const firstTime = motion[0].t
-        const span = motion[motion.length - 1].t - firstTime
-        if (span > 0) {
-          playbackTime = Math.min(elapsedMs, span)
-          const targetTime = firstTime + playbackTime
-          const play = playRef.current
-          if (targetTime < motion[play.idx].t) play.idx = 0
-          while (play.idx < motion.length - 2 && motion[play.idx + 1].t <= targetTime) play.idx++
+      if (ready && motion.length > 1) {
+        const play = playRef.current
+        if (playbackTime < motion[play.idx].t) play.idx = 0
+        while (play.idx < motion.length - 2 && motion[play.idx + 1].t <= playbackTime) play.idx++
 
-          const current = motion[play.idx]
-          const next = motion[Math.min(play.idx + 1, motion.length - 1)]
-          const interval = Math.max(1, next.t - current.t)
-          const alpha = THREE.MathUtils.clamp((targetTime - current.t) / interval, 0, 1)
-          motionSample = {
-            t: targetTime,
-            pitch: THREE.MathUtils.lerp(current.pitch, next.pitch, alpha),
-            roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
-            yaw: THREE.MathUtils.lerp(current.yaw, next.yaw, alpha),
-            bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
-            rp: THREE.MathUtils.lerp(current.rp, next.rp, alpha),
-            rr: THREE.MathUtils.lerp(current.rr, next.rr, alpha),
-            ry: THREE.MathUtils.lerp(current.ry, next.ry, alpha),
-          }
+        const current = motion[play.idx]
+        const next = motion[Math.min(play.idx + 1, motion.length - 1)]
+        const interval = Math.max(1, next.t - current.t)
+        const alpha = THREE.MathUtils.clamp((playbackTime - current.t) / interval, 0, 1)
+        motionSample = {
+          t: playbackTime,
+          pitch: THREE.MathUtils.lerp(current.pitch, next.pitch, alpha),
+          roll: THREE.MathUtils.lerp(current.roll, next.roll, alpha),
+          yaw: THREE.MathUtils.lerp(current.yaw, next.yaw, alpha),
+          bounce: THREE.MathUtils.lerp(current.bounce, next.bounce, alpha),
+          rp: THREE.MathUtils.lerp(current.rp, next.rp, alpha),
+          rr: THREE.MathUtils.lerp(current.rr, next.rr, alpha),
+          ry: THREE.MathUtils.lerp(current.ry, next.ry, alpha),
         }
       }
 
-      const route = routeRef.current
-      const qualities = qualitiesRef.current
-      const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
-      const fallbackDuration = route ? (route.length / ROAD_SPEED) * 1000 : 0
-      const driveDuration = motionSpan > 0 ? motionSpan : fallbackDuration
-      const driveElapsed = driveReadyRef.current ? Math.min(elapsedMs, driveDuration) : 0
-      const routeProgress = driveDuration > 0 ? THREE.MathUtils.clamp(driveElapsed / driveDuration, 0, 1) : 0
+      const progressAtTime = (time: number) => {
+        if (!route) return 0
+        if (route.times.length > 1) return routeProgressAt(route, time)
+        return duration > 0 ? THREE.MathUtils.clamp((time - t0) / duration, 0, 1) : 0
+      }
+      let routeProgress = 0
+      let speedKmh = 0
+      if (ready && route) {
+        routeProgress = progressAtTime(playbackTime)
+        // speed = distance covered over a +-0.5 s window of packet time (smooths the jumps between GPS fixes)
+        const halfWindow = 500
+        const ta = Math.max(t0, playbackTime - halfWindow)
+        const tb = Math.min(t0 + duration, playbackTime + halfWindow)
+        if (tb > ta) {
+          const metersPerSecond = (progressAtTime(tb) - progressAtTime(ta)) * route.length / ((tb - ta) / 1000)
+          speedKmh = metersPerSecond * 3.6
+        }
+      }
+      smoothedSpeed += (speedKmh - smoothedSpeed) * (1 - Math.exp(-6 * deltaSeconds))
       const travelled = route ? routeProgress * route.length : 0
-      const qualityIndex = Math.min(Math.floor(routeProgress * qualities.length), qualities.length - 1)
-      const currentQuality = qualities[qualityIndex] ?? 1
-      if (driveReadyRef.current && currentQuality !== lastDisplayedQuality) {
+      const currentQuality: RoadQuality = ready && route
+        ? route.qualities[qualityIndexAt(route, travelled)] ?? 1
+        : 1
+      if (ready && currentQuality !== lastDisplayedQuality) {
         lastDisplayedQuality = currentQuality
         setDisplayedQuality(currentQuality)
       }
 
-      if (road) road.visible = driveReadyRef.current && route !== null
+      if (road) road.visible = ready && route !== null
       if (road && route) {
         const currentPoint = route.curve.getPointAt(routeProgress)
         const currentTangent = route.curve.getTangentAt(routeProgress).normalize()
@@ -564,8 +661,7 @@ export default function Scene({ fileId, onPositionChange }: {
           tile.root.position.copy(point)
           tile.root.rotation.y = Math.atan2(tangent.x, tangent.z)
 
-          const sampleIndex = Math.min(Math.floor(tileProgress * qualities.length), qualities.length - 1)
-          const quality = qualities[sampleIndex] ?? 1
+          const quality = route.qualities[qualityIndexAt(route, tileDistance)] ?? 1
           if (quality !== tile.quality || !tile.variants[quality].visible) {
             tile.quality = quality
             tile.variants[1].visible = quality === 1
@@ -576,26 +672,27 @@ export default function Scene({ fileId, onPositionChange }: {
       }
 
       if (readoutRef.current) {
-        if (driveReadyRef.current && motionSample) {
+        if (ready && motionSample) {
           const deg = (rad: number) => (rad * 180 / Math.PI).toFixed(1)
           const rate = (v: number) => v.toFixed(1)
           readoutRef.current.textContent =
             `Nagib: ${deg(motionSample.pitch)}°   ${rate(motionSample.rp)} °/s\n` +
             `Prečni nagib: ${deg(motionSample.roll)}°   ${rate(motionSample.rr)} °/s\n` +
-            `Smer: ${deg(motionSample.yaw)}°   ${rate(motionSample.ry)} °/s`
+            `Smer: ${deg(motionSample.yaw)}°   ${rate(motionSample.ry)} °/s\n` +
+            `Hitrost: ${smoothedSpeed.toFixed(1)} km/h`
         } else {
           readoutRef.current.textContent = ''
         }
       }
 
       if (vehicleRig) {
-        const targetPitch = driveReadyRef.current && motionSample
+        const targetPitch = ready && motionSample
           ? THREE.MathUtils.clamp(motionSample.pitch * 0.45, -0.12, 0.12)
           : 0
-        const targetRoll = driveReadyRef.current && motionSample
+        const targetRoll = ready && motionSample
           ? THREE.MathUtils.clamp(motionSample.roll * 0.45, -0.1, 0.1)
           : 0
-        const targetBounce = driveReadyRef.current && motionSample
+        const targetBounce = ready && motionSample
           ? THREE.MathUtils.clamp(motionSample.bounce * 0.012, -0.045, 0.06)
           : 0
         const damping = 1 - Math.exp(-8 * deltaSeconds)
@@ -609,12 +706,12 @@ export default function Scene({ fileId, onPositionChange }: {
         )
       }
 
-      if (playRef.current.start !== trailStart || !driveReadyRef.current) {
+      if (playRef.current.start !== trailStart || !ready) {
         trail.length = 0
         trailStart = playRef.current.start
       }
 
-      if (vehicleRig && driveReadyRef.current) {
+      if (vehicleRig && ready) {
         const last = trail[trail.length - 1]
         if (!last || travelled - last.d >= TRAIL_MIN_STEP) {
           const dy = vehicleRig.position.y - CAR_BASE_Y
