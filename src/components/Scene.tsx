@@ -280,6 +280,9 @@ export default function Scene({ fileId, onPositionChange }: {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const readoutRef = useRef<HTMLDivElement>(null)
+  const seekRef = useRef<HTMLInputElement>(null)
+  const durationRef = useRef(0)
+  const seekPendingRef = useRef(false)
 
   useEffect(() => {
     positionCallbackRef.current = onPositionChange
@@ -521,8 +524,12 @@ export default function Scene({ fileId, onPositionChange }: {
       const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
       const fallbackDuration = route ? (route.length / ROAD_SPEED) * 1000 : 0
       const driveDuration = motionSpan > 0 ? motionSpan : fallbackDuration
+      durationRef.current = driveDuration
+      const didSeek = seekPendingRef.current
+      seekPendingRef.current = false
       const driveElapsed = driveReadyRef.current ? Math.min(elapsedMs, driveDuration) : 0
       const routeProgress = driveDuration > 0 ? THREE.MathUtils.clamp(driveElapsed / driveDuration, 0, 1) : 0
+      if (seekRef.current) seekRef.current.value = String(Math.round(routeProgress * 10000))
       const travelled = route ? routeProgress * route.length : 0
       const qualityIndex = Math.min(Math.floor(routeProgress * qualities.length), qualities.length - 1)
       const currentQuality = qualities[qualityIndex] ?? 1
@@ -538,7 +545,7 @@ export default function Scene({ fileId, onPositionChange }: {
         const currentHeading = Math.atan2(currentTangent.x, currentTangent.z)
         road.rotation.y = -currentHeading
 
-        if (now - lastMapUpdate >= 100 && Math.abs(routeProgress - lastMapProgress) > 0.000001) {
+        if (didSeek || (now - lastMapUpdate >= 100 && Math.abs(routeProgress - lastMapProgress) > 0.000001)) {
           positionCallbackRef.current({
             lat: route.origin.lat + currentPoint.z / 110_540,
             lon: route.origin.lon + currentPoint.x / route.metersPerLongitudeDegree,
@@ -598,7 +605,7 @@ export default function Scene({ fileId, onPositionChange }: {
         const targetBounce = driveReadyRef.current && motionSample
           ? THREE.MathUtils.clamp(motionSample.bounce * 0.012, -0.045, 0.06)
           : 0
-        const damping = 1 - Math.exp(-8 * deltaSeconds)
+        const damping = didSeek ? 1 : 1 - Math.exp(-8 * deltaSeconds)
 
         vehicleRig.rotation.x = THREE.MathUtils.lerp(vehicleRig.rotation.x, targetPitch, damping)
         vehicleRig.rotation.z = THREE.MathUtils.lerp(vehicleRig.rotation.z, -targetRoll, damping)
@@ -678,6 +685,26 @@ export default function Scene({ fileId, onPositionChange }: {
 
   return (
     <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
+      {driveReady && !loading && !loadError && <label style={{
+        position: 'absolute', bottom: 16, left: 16, right: 16, zIndex: 2,
+        display: 'flex', alignItems: 'center', gap: 12, padding: '7px 11px', borderRadius: 8,
+        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)', fontSize: 13,
+      }}>
+        Položaj v posnetku
+        <input
+          ref={seekRef}
+          type="range"
+          min={0}
+          max={10000}
+          defaultValue={0}
+          style={{ flex: 1, minWidth: 0 }}
+          onChange={event => {
+            const progress = event.currentTarget.valueAsNumber / 10000
+            playRef.current = { start: performance.now() - progress * durationRef.current, idx: 0 }
+            seekPendingRef.current = true
+          }}
+        />
+      </label>}
       {driveReady && <div style={{
         position: 'absolute', top: 16, left: 16, zIndex: 2,
         display: 'flex', alignItems: 'center', gap: 8,
