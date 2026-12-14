@@ -26,11 +26,7 @@ declare global {
       loadRoadFile: (path: string) => void
       getSectionStats: (fileId: number) => SectionData[]
       exportFile: (fileId: number) => ExportResult
-<<<<<<< HEAD
-      getMotion: (fileId: number) => Promise<MotionSample[]>,
-=======
-      getAccel: (fileId: number) => Promise<{ t: number; x: number; y: number; z: number }[]>,
->>>>>>> 04f13045556ffc752f59f39f89cefa2c3ba7ac23
+      getMotion: (fileId: number) => Promise<MotionSample[]>
     }
   }
 }
