@@ -420,10 +420,17 @@ ipcMain.handle('get-coordinates', () => {
   `).all()
 })
 
+<<<<<<< HEAD
 ipcMain.handle('get-coordinates-by-file', (_event, fileId: number) => {
   return db.prepare('SELECT lat, lon, quality FROM coordinates WHERE file_id = ? ORDER BY id ASC').all(fileId)
 })
 
+=======
+ipcMain.handle('get-coordinates-by-file', (_event, fileId: number) => {
+  return db.prepare('SELECT lat, lon, quality FROM coordinates WHERE file_id = ? ORDER BY id ASC').all(fileId)
+})
+
+>>>>>>> 04f13045556ffc752f59f39f89cefa2c3ba7ac23
 ipcMain.handle('clear-coordinates', () => {
   db.prepare('DELETE FROM coordinates').run()
   db.prepare('DELETE FROM files').run()
@@ -662,11 +669,20 @@ ipcMain.handle('export-file', async (event, fileId: number) => {
   return { ok: true as const, paths: [qualityPath, packetsPath] }
 })
 
+<<<<<<< HEAD
 ipcMain.handle('get-motion', (_event, fileId: number) => {
   return db.prepare(`
     SELECT rel_ts_ms AS t, sensor, x, y, z
     FROM packets
     WHERE file_id = ? AND sensor IN ('accel', 'gyro')
     ORDER BY rel_ts_ms, id
+=======
+ipcMain.handle('get-accel', (_event, fileId: number) => {
+  return db.prepare(`
+    SELECT rel_ts_ms AS t, x, y, z
+    FROM packets
+    WHERE file_id = ? AND sensor = 'accel'
+    ORDER BY rel_ts_ms
+>>>>>>> 04f13045556ffc752f59f39f89cefa2c3ba7ac23
   `).all(fileId)
 })

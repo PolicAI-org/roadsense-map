@@ -15,6 +15,7 @@ import goodRoadTextureUrl from '../assets/roads/lepa_cesta.jpg'
 import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
 import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
 
+
 type PacketData = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }
 type Motion = {
   t: number
