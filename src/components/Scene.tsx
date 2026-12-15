@@ -621,11 +621,49 @@ function rebuildGroundMesh({ rows, mesh, heightGain }: DrivenGround) {
 
 // ---- okolica ----
 
+function crossesFootprint(path: THREE.Vector2[], rings: THREE.Vector2[][], bounds: THREE.Box2) {
+  for (let index = 1; index < path.length; index++) {
+    const start = path[index - 1]
+    const end = path[index]
+    const minX = Math.min(start.x, end.x)
+    const maxX = Math.max(start.x, end.x)
+    const minY = Math.min(start.y, end.y)
+    const maxY = Math.max(start.y, end.y)
+    if (maxX < bounds.min.x || minX > bounds.max.x || maxY < bounds.min.y || minY > bounds.max.y) continue
+
+    let inside = false
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const a = ring[j]
+        const b = ring[i]
+        const edgeX = b.x - a.x
+        const edgeY = b.y - a.y
+        if ((a.y > start.y) !== (b.y > start.y) &&
+            start.x < a.x + edgeX * (start.y - a.y) / edgeY) inside = !inside
+
+        if (maxX < Math.min(a.x, b.x) || minX > Math.max(a.x, b.x) ||
+            maxY < Math.min(a.y, b.y) || minY > Math.max(a.y, b.y)) continue
+        const roadX = end.x - start.x
+        const roadY = end.y - start.y
+        const sideA = roadX * (a.y - start.y) - roadY * (a.x - start.x)
+        const sideB = roadX * (b.y - start.y) - roadY * (b.x - start.x)
+        const sideStart = edgeX * (start.y - a.y) - edgeY * (start.x - a.x)
+        const sideEnd = edgeX * (end.y - a.y) - edgeY * (end.x - a.x)
+        if (sideA * sideB <= 0 && sideStart * sideEnd <= 0) return true
+      }
+    }
+    if (inside) return true
+  }
+  return false
+}
+
 function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
   const group = new THREE.Group()
   const bounds = new THREE.Box3().setFromPoints(route.curve.points).expandByScalar(65)
   const colors = { building: 0xb9ac9d, green: 0x65934e, water: 0x5395ae }
   const materials = new Map<SurroundingFeature['kind'], THREE.MeshLambertMaterial>()
+  const roadPath = route.curve.getPoints(route.curve.arcLengthDivisions)
+    .map(point => new THREE.Vector2(point.x, -point.z))
 
   for (const { kind, coordinates, height } of features) {
     const rings = coordinates.map(ring => ring.map(([lon, lat]) => new THREE.Vector2(
@@ -640,8 +678,11 @@ function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
     if (area.max.x < bounds.min.x || area.min.x > bounds.max.x ||
         -area.min.y < bounds.min.z || -area.max.y > bounds.max.z) continue
 
+    const validHoles = holes.filter(ring => ring.length >= 4)
+    if (kind === 'building' && crossesFootprint(roadPath, [outline, ...validHoles], area)) continue
+
     const shape = new THREE.Shape(outline)
-    shape.holes = holes.filter(ring => ring.length >= 4).map(ring => new THREE.Path(ring))
+    shape.holes = validHoles.map(ring => new THREE.Path(ring))
     const geometry = kind === 'building'
       ? new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false })
       : new THREE.ShapeGeometry(shape)
