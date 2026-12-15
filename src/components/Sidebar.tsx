@@ -6,6 +6,7 @@ import ButtonBox from './ButtonBox'
 import DropdownList from './DropdownList'
 import Dropdown from './Dropdown'
 import StatsBox from './StatsBox'
+import Credits from './Credits'
 
 export default function Sidebar({ refreshKey, setRefreshKey, onSelect, onDelete, onVisibilityChange, onFitBounds }: {
   refreshKey: number
@@ -75,6 +76,7 @@ export default function Sidebar({ refreshKey, setRefreshKey, onSelect, onDelete,
         onToggleVisibility={() => toggleVisibility(f.id)}
         onInfo={() => { setStats(null); setInfoFile(f) }} />)}
       </DropdownList>
+      <Credits />
 
       {infoFile && (
         <InfoPanel

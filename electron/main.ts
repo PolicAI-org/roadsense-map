@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, shell } from 'electron'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -130,6 +130,11 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, '../dist-electron/preload.mjs'),
     },
+  })
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://')) void shell.openExternal(url)
+    return { action: 'deny' }
   })
 
   // Test active push message to Renderer-process.
