@@ -15,6 +15,7 @@ import veryBadRoadModelUrl from '../assets/roads/zelo_slab_odsek.obj?url'
 import goodRoadTextureUrl from '../assets/roads/lepa_cesta.jpg'
 import badRoadTextureUrl from '../assets/roads/slaba_cesta.jpg'
 import veryBadRoadTextureUrl from '../assets/roads/zelo_slaba_cesta.jpg'
+import gravelTextureUrl from '../assets/roads/gravely.jpg'
 
 // ---- tipi ----
 type PacketData = { t: number; sensor: 'accel' | 'gyro'; x: number; y: number; z: number }
@@ -346,14 +347,19 @@ function forEachMesh(model: THREE.Object3D, visit: (mesh: THREE.Mesh) => void) {
   model.traverse(object => { if (object instanceof THREE.Mesh) visit(object) })
 }
 
-function prepareRoadModel(model: THREE.Group, texture: THREE.Texture, quality: RoadQuality) {
+function prepareRoadModel(
+  model: THREE.Group,
+  texture: THREE.Texture,
+  gravelTexture: THREE.Texture,
+  quality: RoadQuality,
+) {
   const surface = new THREE.MeshStandardMaterial({
     map: texture,
     color: quality === 1 ? 0xffffff : quality === 2 ? 0xe7e2da : 0xd8d1c8,
     roughness: quality === 1 ? 0.82 : 0.98,
     metalness: 0,
   })
-  const underside = new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 1 })
+  const underside = new THREE.MeshStandardMaterial({ map: gravelTexture, color: 0x7c7c7c, roughness: 0.8 })
   const shoulder = new THREE.MeshStandardMaterial({ color: quality === 1 ? 0x514b3d : 0x423a31, roughness: 1 })
   replaceMaterials(model, name => (name === 'Material.001' ? surface : name === 'Material.002' ? shoulder : underside))
   forEachMesh(model, mesh => { mesh.receiveShadow = true })
@@ -797,7 +803,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         const objectLoader = new OBJLoader()
         const [
           car, goodRoad, badRoad, veryBadRoad,
-          bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture,
+          bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture, gravelTexture,
         ] = await Promise.all([
           objectLoader.loadAsync(carModelUrl),
           objectLoader.loadAsync(goodRoadModelUrl),
@@ -809,16 +815,17 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
           textureLoader.loadAsync(goodRoadTextureUrl),
           textureLoader.loadAsync(badRoadTextureUrl),
           textureLoader.loadAsync(veryBadRoadTextureUrl),
+          textureLoader.loadAsync(gravelTextureUrl),
         ])
 
         if (disposed) return
-        ;[bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture]
+        ;[bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture, gravelTexture]
           .forEach(texture => configureTexture(texture, renderer))
 
         const templates = {
-          1: prepareRoadModel(goodRoad, goodTexture, 1),
-          2: prepareRoadModel(badRoad, badTexture, 2),
-          3: prepareRoadModel(veryBadRoad, veryBadTexture, 3),
+          1: prepareRoadModel(goodRoad, goodTexture, gravelTexture, 1),
+          2: prepareRoadModel(badRoad, badTexture, gravelTexture, 2),
+          3: prepareRoadModel(veryBadRoad, veryBadTexture, gravelTexture, 3),
         }
         for (let index = 0; index < ROAD_TILE_COUNT; index++) {
           const root = new THREE.Group()
