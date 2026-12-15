@@ -63,6 +63,8 @@ db.exec(`
 
 try { 
   db.exec('ALTER TABLE coordinates ADD COLUMN ts INTEGER') 
-} catch {}
+} catch {
+  console.error("Unable to update database to new format. Database is most likely already up to date.")
+}
 
 export default db;
