@@ -7,6 +7,7 @@ import type { PlaybackPosition } from './playback'
 import type { SurroundingFeature } from './surroundings'
 
 const PIP_MARGIN = 16
+const SEEK_BAR_SPACE = 48 // prostor za drsnik položaja pod malim oknom
 const PIP_MIN_W = 240
 const PIP_MIN_H = 160
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), Math.max(lo, hi))
@@ -28,6 +29,8 @@ export default function App() {
     setPlaybackPosition(position)
   }, [])
 
+  const pipBottom = swapped ? PIP_MARGIN + SEEK_BAR_SPACE : PIP_MARGIN
+
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
     const handle = e.currentTarget
@@ -37,7 +40,7 @@ export default function App() {
     const onMove = (ev: PointerEvent) => {
       setPip({
         w: clamp(area.right - PIP_MARGIN - ev.clientX, PIP_MIN_W, area.width - 2 * PIP_MARGIN),
-        h: clamp(area.bottom - PIP_MARGIN - ev.clientY, PIP_MIN_H, area.height - 2 * PIP_MARGIN),
+        h: clamp(area.bottom - pipBottom - ev.clientY, PIP_MIN_H, area.height - PIP_MARGIN - pipBottom),
       })
     }
     const onUp = (ev: PointerEvent) => {
@@ -51,8 +54,9 @@ export default function App() {
 
   const fullStyle: React.CSSProperties = { position: 'absolute', inset: 0 }
   const pipStyle: React.CSSProperties = {
-    position: 'absolute', right: PIP_MARGIN, bottom: PIP_MARGIN,
+    position: 'absolute', right: PIP_MARGIN, bottom: pipBottom,
     width: pip.w, height: pip.h, zIndex: 10,
+    maxWidth: `calc(100% - ${2 * PIP_MARGIN}px)`, maxHeight: `calc(100% - ${PIP_MARGIN + pipBottom}px)`,
     border: '1px solid var(--border)', borderRadius: 8,
     overflow: 'hidden', boxShadow: 'var(--shadow-lg)',
   }

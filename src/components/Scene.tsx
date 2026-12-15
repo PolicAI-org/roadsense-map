@@ -89,7 +89,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
 
   useEffect(() => {
     positionCallbackRef.current = onPositionChange
-  }, [onPositionChange])
+  }, [onPositionChange]) /*onPositionChange je za prikaz lokacije na zemljevidu*/
 
   useEffect(() => {
     surroundingsRef.current = surroundings
