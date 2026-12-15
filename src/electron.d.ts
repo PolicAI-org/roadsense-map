@@ -18,7 +18,6 @@ declare global {
         bounds: { minLat: number; maxLat: number; minLon: number; maxLon: number }
       }>
       getCoordinates: () => Promise<{ lat: number; lon: number; quality: number; file_id: number }[]>
-      getCoordinatesByFile: (fileId: number) => Promise<{ lat: number; lon: number; quality: number }[]>
       clearCoordinates: () => Promise<void>
       getTheme: () => Promise<'dark' | 'light' | 'system'>
       onThemeChange: (callback: (theme: 'dark' | 'light' | 'system') => void) => void
@@ -27,6 +26,8 @@ declare global {
       getSectionStats: (fileId: number) => SectionData[]
       exportFile: (fileId: number) => ExportResult
       getMotion: (fileId: number) => Promise<MotionSample[]>
+      getGpsSpeed: (fileId: number) => Promise<{ t: number; v: number }[]>
+      getCoordinatesByFile: (fileId: number) => Promise<{ lat: number; lon: number; quality: number; ts: number | null }[]>
     }
   }
 }

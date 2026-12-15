@@ -61,4 +61,10 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_packets_file_id ON packets(file_id);
 `);
 
+try { 
+  db.exec('ALTER TABLE coordinates ADD COLUMN ts INTEGER') 
+} catch {
+  console.error("Unable to update database to new format. Database is most likely already up to date.")
+}
+
 export default db;

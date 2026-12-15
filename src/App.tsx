@@ -101,7 +101,7 @@ export default function App() {
         </div>
 
         <div style={swapped ? fullStyle : pipStyle}>
-          <ScenePanel fileId={selectedFileId} onPositionChange={handlePlaybackPosition} surroundings={surroundings} />
+          <ScenePanel fileId={selectedFileId} compact={!swapped} onPositionChange={handlePlaybackPosition} surroundings={surroundings} />
           {!swapped && pipControls}
         </div>
       </div>

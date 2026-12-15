@@ -377,7 +377,7 @@ ipcMain.handle('import-file', async (_event, filepath: string) => {
 
   const insertFile = db.prepare(`INSERT INTO files (file_name, title) VALUES (?, ?)`)
   const insertCoord = db.prepare(`
-    INSERT INTO coordinates (lat, lon, quality, file_id, section_id) VALUES (?, ?, ?, ?, ?)
+    INSERT INTO coordinates (lat, lon, quality, file_id, section_id, ts) VALUES (?, ?, ?, ?, ?, ?)
   `)
   const insertPacket = db.prepare(`
     INSERT INTO packets
@@ -390,7 +390,7 @@ ipcMain.handle('import-file', async (_event, filepath: string) => {
     const { lastInsertRowid } = insertFile.run(filename, filename)
     for (const r of results) {
       const section_id = findNearestRoad(r.lat, r.lon, sectionCoords)
-      insertCoord.run(r.lat, r.lon, r.quality, lastInsertRowid, section_id)
+      insertCoord.run(r.lat, r.lon, r.quality, lastInsertRowid, section_id, r.timestamp)
     }
     for (const p of packets) {
       insertPacket.run(
@@ -421,7 +421,9 @@ ipcMain.handle('get-coordinates', () => {
 })
 
 ipcMain.handle('get-coordinates-by-file', (_event, fileId: number) => {
-  return db.prepare('SELECT lat, lon, quality FROM coordinates WHERE file_id = ? ORDER BY id ASC').all(fileId)
+  return db.prepare(
+    'SELECT lat, lon, quality, ts FROM coordinates WHERE file_id = ? ORDER BY id ASC'
+  ).all(fileId)
 })
 
 ipcMain.handle('clear-coordinates', () => {
@@ -664,9 +666,22 @@ ipcMain.handle('export-file', async (event, fileId: number) => {
 
 ipcMain.handle('get-motion', (_event, fileId: number) => {
   return db.prepare(`
-    SELECT rel_ts_ms AS t, sensor, x, y, z
+    SELECT unix_ts_ms AS t, sensor, x, y, z
     FROM packets
     WHERE file_id = ? AND sensor IN ('accel', 'gyro')
-    ORDER BY rel_ts_ms, id
+    ORDER BY unix_ts_ms, id
+  `).all(fileId)
+})
+
+// GPS speed is repeated on every packet until the next fix, so only the rows where it changes are returned
+ipcMain.handle('get-gps-speed', (_event, fileId: number) => {
+  return db.prepare(`
+    SELECT t, v FROM (
+      SELECT unix_ts_ms AS t, speed_ms AS v,
+             LAG(speed_ms) OVER (ORDER BY unix_ts_ms, id) AS prev
+      FROM packets
+      WHERE file_id = ? AND speed_ms IS NOT NULL AND is_stale = 0
+    )
+    WHERE prev IS NULL OR v != prev
   `).all(fileId)
 })
