@@ -194,6 +194,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     let carModel: CarModel | null = null
     let drivenGround: DrivenGround | null = null
     let surroundingsGroup: THREE.Group | null = null
+    let roadHalfWidth = 0
     let surroundingsRoute: RouteData | null = null
     let renderedFeatures: SurroundingFeature[] | null = null
 
@@ -239,6 +240,9 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
           2: prepareRoadModel(badRoad, badTexture, gravelTexture, 2),
           3: prepareRoadModel(veryBadRoad, veryBadTexture, gravelTexture, 3),
         }
+        roadHalfWidth = Math.max(...ROAD_QUALITIES.map(quality =>
+          new THREE.Box3().setFromObject(templates[quality]).getSize(new THREE.Vector3()).x / 2,
+        ))
         for (let index = 0; index < ROAD_TILE_COUNT; index++) {
           const root = new THREE.Group()
           const variants = {
@@ -341,7 +345,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       }
       surroundingsRoute = route
       renderedFeatures = surroundingsRef.current
-      surroundingsGroup = route ? buildSurroundings(route, renderedFeatures) : null
+      surroundingsGroup = route ? buildSurroundings(route, renderedFeatures, roadHalfWidth) : null
       if (surroundingsGroup) road.add(surroundingsGroup)
     }
 
