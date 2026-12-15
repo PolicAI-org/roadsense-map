@@ -100,6 +100,7 @@ const GROUND_BAD_COLOR = new THREE.Color(ROAD_COLORS[3])
 
 // predvajanje
 const PLAYBACK_SPEED = { initial: 1, min: 0.25, max: 4, step: 0.25 }
+const SEEK_STEPS = 10_000
 
 // senzorji
 const GYRO_DPS_PER_LSB = 0.0175
@@ -618,28 +619,8 @@ function rebuildGroundMesh({ rows, mesh, heightGain }: DrivenGround) {
   mesh.geometry.setDrawRange(0, (rows.length - 1) * (GROUND_COLUMNS - 1) * 6)
 }
 
-// ---- komponenta ----
+// ---- okolica ----
 
-function SettingSlider({ label, value, range, onChange }: {
-  label: string
-  value: number
-  range: { min: number; max: number; step: number }
-  onChange: (value: number) => void
-}) {
-  return (
-    <label style={{ display: 'grid', gridTemplateColumns: '72px 1fr 34px', alignItems: 'center', gap: 6 }}>
-      {label}
-      <input
-        type="range" min={range.min} max={range.max} step={range.step} value={value}
-        onChange={event => onChange(Number(event.target.value))}
-        style={{ width: '100%', minWidth: 0, margin: 0, cursor: 'pointer' }}
-      />
-      <span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{value}×</span>
-    </label>
-  )
-}
-
-export default function Scene({ fileId, compact, onPositionChange }: {
 function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
   const group = new THREE.Group()
   const bounds = new THREE.Box3().setFromPoints(route.curve.points).expandByScalar(65)
@@ -648,8 +629,8 @@ function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
 
   for (const { kind, coordinates, height } of features) {
     const rings = coordinates.map(ring => ring.map(([lon, lat]) => new THREE.Vector2(
-      (lon - route.origin.lon) * route.metersPerLongitudeDegree,
-      (route.origin.lat - lat) * 110_540,
+      -(lon - route.origin.lon) * route.metersPerLongitudeDegree,
+      (route.origin.lat - lat) * METERS_PER_LATITUDE_DEGREE,
     )))
     const [outline, ...holes] = rings
     if (!outline || outline.length < 4 || !rings.every(ring => ring.every(point =>
@@ -678,7 +659,28 @@ function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
   return group
 }
 
-export default function Scene({ fileId, onPositionChange, surroundings }: {
+// ---- komponenta ----
+
+function SettingSlider({ label, value, range, onChange }: {
+  label: string
+  value: number
+  range: { min: number; max: number; step: number }
+  onChange: (value: number) => void
+}) {
+  return (
+    <label style={{ display: 'grid', gridTemplateColumns: '72px 1fr 34px', alignItems: 'center', gap: 6 }}>
+      {label}
+      <input
+        type="range" min={range.min} max={range.max} step={range.step} value={value}
+        onChange={event => onChange(Number(event.target.value))}
+        style={{ width: '100%', minWidth: 0, margin: 0, cursor: 'pointer' }}
+      />
+      <span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{value}×</span>
+    </label>
+  )
+}
+
+export default function Scene({ fileId, compact, onPositionChange, surroundings }: {
   fileId: number | null
   compact: boolean
   onPositionChange: (position: PlaybackPosition | null) => void
@@ -686,12 +688,12 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   const readoutRef = useRef<HTMLDivElement>(null)
+  const seekRef = useRef<HTMLInputElement>(null)
   const motionRef = useRef<Motion[]>([])
   const gpsSpeedRef = useRef<SpeedSample[]>([])
   const timelineRef = useRef<Timeline>({ t0: 0, duration: 0 })
   const routeRef = useRef<RouteData | null>(null)
   const surroundingsRef = useRef(surroundings)
-  const driveReadyRef = useRef(false)
   const positionCallbackRef = useRef(onPositionChange)
   const playRef = useRef({ elapsedMs: 0, idx: 0 })
   const [heightGain, setHeightGain] = useState(GROUND_HEIGHT_GAIN.initial)
@@ -702,20 +704,18 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
   const [driveReady, setDriveReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const readoutRef = useRef<HTMLDivElement>(null)
-  const seekRef = useRef<HTMLInputElement>(null)
-  const durationRef = useRef(0)
-  const seekPendingRef = useRef(false)
 
   useEffect(() => {
     positionCallbackRef.current = onPositionChange
   }, [onPositionChange])
 
   useEffect(() => {
-    settingsRef.current = { heightGain, bounceBoost, playbackSpeed }
-  }, [heightGain, bounceBoost, playbackSpeed])
     surroundingsRef.current = surroundings
   }, [surroundings])
+
+  useEffect(() => {
+    settingsRef.current = { heightGain, bounceBoost, playbackSpeed }
+  }, [heightGain, bounceBoost, playbackSpeed])
 
   useEffect(() => {
     let active = true
@@ -755,19 +755,6 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
     if (!element) return
 
     // ---- postavitev scene ----
-    let disposed = false
-    let frame = 0
-    let previousFrame = performance.now()
-    let lastMapUpdate = 0
-    let lastMapProgress = -1
-    let lastDisplayedQuality: RoadQuality = 1
-    let vehicleRig: THREE.Group | null = null
-    let road: THREE.Group | null = null
-    let surroundingsGroup: THREE.Group | null = null
-    let surroundingsRoute: RouteData | null = null
-    let renderedFeatures: SurroundingFeature[] | null = null
-    const roadTiles: RoadTile[] = []
-
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x9eb7c9)
     scene.fog = new THREE.Fog(0x9eb7c9, 14, 34)
@@ -826,6 +813,9 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
 
     let carModel: CarModel | null = null
     let drivenGround: DrivenGround | null = null
+    let surroundingsGroup: THREE.Group | null = null
+    let surroundingsRoute: RouteData | null = null
+    let renderedFeatures: SurroundingFeature[] | null = null
 
     // ---- stanje med sličicami ----
     let disposed = false
@@ -837,7 +827,7 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
     let smoothedSpeed = 0
     let wheelAngle = 0
     let steerCurvature = 0
-    let drivenGroundPlay = playRef.current
+    let previousPlay = playRef.current
 
     const loadScene = async () => {
       try {
@@ -907,7 +897,7 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
       road.position.copy(point).applyAxisAngle(Y_AXIS, -heading).negate()
       road.position.z += carModel?.rearAxleZ ?? 0
 
-      if (now - lastMapUpdate >= 100 && Math.abs(progress - lastMapProgress) > 0.000001) {
+      if ((now - lastMapUpdate >= 100 || lastMapProgress < 0) && Math.abs(progress - lastMapProgress) > 0.000001) {
         positionCallbackRef.current({
           lat: route.origin.lat + point.z / METERS_PER_LATITUDE_DEGREE,
           lon: route.origin.lon - point.x / route.metersPerLongitudeDegree,
@@ -956,11 +946,20 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
       })
     }
 
-    function updateGround(ground: DrivenGround, car: CarModel, ready: boolean, vibration: number) {
-      if (playRef.current !== drivenGroundPlay || !ready) {
-        drivenGroundPlay = playRef.current
-        resetDrivenGround(ground)
+    function updateSurroundings(route: RouteData | null) {
+      if (route === surroundingsRoute && surroundingsRef.current === renderedFeatures) return
+      if (surroundingsGroup) {
+        road.remove(surroundingsGroup)
+        disposeScene(surroundingsGroup)
       }
+      surroundingsRoute = route
+      renderedFeatures = surroundingsRef.current
+      surroundingsGroup = route ? buildSurroundings(route, renderedFeatures) : null
+      if (surroundingsGroup) road.add(surroundingsGroup)
+    }
+
+    function updateGround(ground: DrivenGround, car: CarModel, ready: boolean, didSeek: boolean, vibration: number) {
+      if (didSeek || !ready) resetDrivenGround(ground)
       if (!ready) return
       road.updateMatrixWorld()
       vehicleRig.updateMatrixWorld()
@@ -992,101 +991,47 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
       const timeline = timelineRef.current
 
       const play = playRef.current
+      const didSeek = play !== previousPlay
+      previousPlay = play
+      if (didSeek) lastMapProgress = -1
+      const dampSeconds = didSeek ? Infinity : deltaSeconds
       play.elapsedMs = Math.min(play.elapsedMs + frameMs * playbackSpeed, timeline.duration)
       const playbackTime = timeline.t0 + play.elapsedMs
+      if (seekRef.current && timeline.duration > 0) {
+        seekRef.current.value = String(Math.round(play.elapsedMs / timeline.duration * SEEK_STEPS))
+      }
       const motionSample = ready && motion.length > 1 ? sampleMotion(motion, play, playbackTime) : null
 
       road.visible = ready
+      updateSurroundings(route)
       if (route) {
         const progress = progressAtTime(route, timeline, playbackTime)
         const travelled = progress * route.length
         smoothedSpeed = THREE.MathUtils.damp(
-          smoothedSpeed, speedKmhAt(route, timeline, gpsSpeedRef.current, playbackTime), 6, deltaSeconds)
-        steerCurvature = THREE.MathUtils.damp(steerCurvature, routeCurvatureAt(route, progress), 4, deltaSeconds)
+          smoothedSpeed, speedKmhAt(route, timeline, gpsSpeedRef.current, playbackTime), 6, dampSeconds)
+        steerCurvature = THREE.MathUtils.damp(steerCurvature, routeCurvatureAt(route, progress), 4, dampSeconds)
 
         const quality = route.qualities[qualityIndexAt(route, travelled)] ?? 1
         if (quality !== lastDisplayedQuality) {
           lastDisplayedQuality = quality
           setDisplayedQuality(quality)
-      if (road && (route !== surroundingsRoute || surroundingsRef.current !== renderedFeatures)) {
-        if (surroundingsGroup) {
-          road.remove(surroundingsGroup)
-          disposeScene(surroundingsGroup)
-        }
-        surroundingsRoute = route
-        renderedFeatures = surroundingsRef.current
-        surroundingsGroup = route ? buildSurroundings(route, renderedFeatures) : null
-        if (surroundingsGroup) road.add(surroundingsGroup)
-      }
-      const qualities = qualitiesRef.current
-      const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
-      const fallbackDuration = route ? (route.length / ROAD_SPEED) * 1000 : 0
-      const driveDuration = motionSpan > 0 ? motionSpan : fallbackDuration
-      durationRef.current = driveDuration
-      const didSeek = seekPendingRef.current
-      seekPendingRef.current = false
-      const driveElapsed = driveReadyRef.current ? Math.min(elapsedMs, driveDuration) : 0
-      const routeProgress = driveDuration > 0 ? THREE.MathUtils.clamp(driveElapsed / driveDuration, 0, 1) : 0
-      if (seekRef.current) seekRef.current.value = String(Math.round(routeProgress * 10000))
-      const travelled = route ? routeProgress * route.length : 0
-      const qualityIndex = Math.min(Math.floor(routeProgress * qualities.length), qualities.length - 1)
-      const currentQuality = qualities[qualityIndex] ?? 1
-      if (driveReadyRef.current && currentQuality !== lastDisplayedQuality) {
-        lastDisplayedQuality = currentQuality
-        setDisplayedQuality(currentQuality)
-      }
-
-      if (road) road.visible = driveReadyRef.current && route !== null
-      if (road && route) {
-        const currentPoint = route.curve.getPointAt(routeProgress)
-        const currentTangent = route.curve.getTangentAt(routeProgress).normalize()
-        const currentHeading = Math.atan2(currentTangent.x, currentTangent.z)
-        road.rotation.y = -currentHeading
-
-        if (didSeek || (now - lastMapUpdate >= 100 && Math.abs(routeProgress - lastMapProgress) > 0.000001)) {
-          positionCallbackRef.current({
-            lat: route.origin.lat + currentPoint.z / 110_540,
-            lon: route.origin.lon + currentPoint.x / route.metersPerLongitudeDegree,
-            bearing: (THREE.MathUtils.radToDeg(currentHeading) + 360) % 360,
-          })
-          lastMapUpdate = now
-          lastMapProgress = routeProgress
         }
         placeRoad(route, progress, now)
         updateRoadTiles(route, travelled)
       } else {
-        smoothedSpeed = THREE.MathUtils.damp(smoothedSpeed, 0, 6, deltaSeconds)
+        smoothedSpeed = THREE.MathUtils.damp(smoothedSpeed, 0, 6, dampSeconds)
       }
 
       if (readoutRef.current) {
         readoutRef.current.textContent = motionSample ? `Hitrost: ${smoothedSpeed.toFixed(1)} km/h` : ''
       }
 
-      updateVehicleBody(motionSample, deltaSeconds)
+      updateVehicleBody(motionSample, dampSeconds)
       if (carModel) {
         updateWheels(carModel, ready, deltaSeconds)
-        if (drivenGround) updateGround(drivenGround, carModel, ready, motionSample?.vibration ?? 0)
-      if (vehicleRig) {
-        const targetPitch = driveReadyRef.current && motionSample
-          ? THREE.MathUtils.clamp(motionSample.pitch * 0.45, -0.12, 0.12)
-          : 0
-        const targetRoll = driveReadyRef.current && motionSample
-          ? THREE.MathUtils.clamp(motionSample.roll * 0.45, -0.1, 0.1)
-          : 0
-        const targetBounce = driveReadyRef.current && motionSample
-          ? THREE.MathUtils.clamp(motionSample.bounce * 0.012, -0.045, 0.06)
-          : 0
-        const damping = didSeek ? 1 : 1 - Math.exp(-8 * deltaSeconds)
-
-        vehicleRig.rotation.x = THREE.MathUtils.lerp(vehicleRig.rotation.x, targetPitch, damping)
-        vehicleRig.rotation.z = THREE.MathUtils.lerp(vehicleRig.rotation.z, -targetRoll, damping)
-        vehicleRig.position.set(
-          0,
-          THREE.MathUtils.lerp(vehicleRig.position.y, CAR_BASE_Y + targetBounce, damping),
-          0,
-        )
+        if (drivenGround) updateGround(drivenGround, carModel, ready, didSeek, motionSample?.vibration ?? 0)
       }
-      updateDirectionArrow(motionSample, deltaSeconds)
+      updateDirectionArrow(motionSample, dampSeconds)
 
       controls.update()
       renderer.render(scene, camera)
@@ -1117,12 +1062,8 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
 
   return (
     <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-      {driveReady && !loading && !loadError && <label style={{
-        position: 'absolute', bottom: 16, left: 16, right: 16, zIndex: 2,
-        display: 'flex', alignItems: 'center', gap: 12, padding: '7px 11px', borderRadius: 8,
-        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)', fontSize: 13,
-      }}>
-         <div style={{ ...OVERLAY_BOX, ...(compact ? { top: 8, right: 46 } : { top: 16, right: 16 }) }}>
+      {driveReady && (
+        <div style={{ ...OVERLAY_BOX, ...(compact ? { top: 8, right: 46 } : { top: 16, right: 16 }) }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
             {ROAD_LABELS[displayedQuality]}
@@ -1132,43 +1073,24 @@ export default function Scene({ fileId, onPositionChange, surroundings }: {
           <SettingSlider label="Odskok" value={bounceBoost} range={CAR_BOUNCE_BOOST} onChange={setBounceBoost} />
           <SettingSlider label="Predvajanje" value={playbackSpeed} range={PLAYBACK_SPEED} onChange={setPlaybackSpeed} />
         </div>
-        Položaj v posnetku
-        <input
-          ref={seekRef}
-          type="range"
-          min={0}
-          max={10000}
-          defaultValue={0}
-          style={{ flex: 1, minWidth: 0 }}
-          onChange={event => {
-            const progress = event.currentTarget.valueAsNumber / 10000
-            playRef.current = { start: performance.now() - progress * durationRef.current, idx: 0 }
-            seekPendingRef.current = true
-          }}
-        />
-      </label>}
-      {driveReady && <div style={{
-        position: 'absolute', top: 16, left: 16, zIndex: 2,
-        display: 'flex', alignItems: 'center', gap: 8,
-        padding: '7px 11px', borderRadius: 8,
-        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
-        border: '1px solid rgba(255,255,255,0.12)',
-        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
-        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
-      }}>
-        <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
-        {ROAD_LABELS[displayedQuality]}
-      </div>}
-      {driveReady && <div ref={readoutRef} style={{
-        position: 'absolute', top: 56, left: 16, zIndex: 2,
-        padding: '7px 11px', borderRadius: 8,
-        color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
-        border: '1px solid rgba(255,255,255,0.12)',
-        boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
-        pointerEvents: 'none', fontSize: 13, fontWeight: 600,
-        fontVariantNumeric: 'tabular-nums', lineHeight: 1.5,
-        whiteSpace: 'pre',
-      }} />}
+      )}
+      {driveReady && !loading && !loadError && (
+        <label style={{
+          ...OVERLAY_BOX, width: 'auto', bottom: 16, left: 16, right: 16,
+          display: 'flex', alignItems: 'center', gap: 12,
+        }}>
+          Položaj v posnetku
+          <input
+            ref={seekRef}
+            type="range" min={0} max={SEEK_STEPS} defaultValue={0}
+            onChange={event => {
+              const progress = event.currentTarget.valueAsNumber / SEEK_STEPS
+              playRef.current = { elapsedMs: progress * timelineRef.current.duration, idx: 0 }
+            }}
+            style={{ flex: 1, minWidth: 0, margin: 0, cursor: 'pointer' }}
+          />
+        </label>
+      )}
       {(loading || loadError) && (
         <div style={{
           position: 'absolute', inset: 0, zIndex: 3,

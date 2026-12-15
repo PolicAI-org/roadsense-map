@@ -2,7 +2,7 @@ import Scene from './Scene'
 import type { PlaybackPosition } from '../playback'
 import type { SurroundingFeature } from '../surroundings'
 
-export default function ScenePanel({ fileId, compact onPositionChange, surroundings }: {
+export default function ScenePanel({ fileId, compact, onPositionChange, surroundings }: {
   fileId: number | null
   compact: boolean
   onPositionChange: (position: PlaybackPosition | null) => void
