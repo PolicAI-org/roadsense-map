@@ -6,7 +6,7 @@ import type { PlaybackPosition } from '../playback'
 import type { SurroundingFeature } from '../surroundings'
 import { buildRoute, buildTimeline, METERS_PER_LATITUDE_DEGREE, progressAtTime, qualityIndexAt, routeCurvatureAt, type RouteData, type Timeline } from '../scene/route'
 import { sampleMotion, toMotion, type Motion, type MotionState } from '../scene/motion'
-import { configureTexture, createDirectionArrow, disposeScene, prepareCar, prepareRoadModel, setTileQuality, type CarModel, type RoadTile } from '../scene/models'
+import { configureTexture, disposeScene, prepareCar, prepareRoadModel, setTileQuality, type CarModel, type RoadTile } from '../scene/models'
 import { CAR_BASE_Y, createDrivenGround, GROUND_HEIGHT_GAIN, rebuildGroundMesh, recordGroundRow, resetDrivenGround, type DrivenGround } from '../scene/drivenGround'
 import { buildSurroundings } from '../scene/surroundings3d'
 import { ROAD_COLORS, ROAD_LABELS, ROAD_QUALITIES, type RoadQuality } from '../scene/roadQuality'
@@ -43,13 +43,8 @@ const CAR_BOUNCE_BOOST = { initial: 1, min: 0, max: 5, step: 0.25 } // pretirava
 // krmiljenje
 const STEER_MAX = THREE.MathUtils.degToRad(35)
 
-// puščica smeri
-const ARROW_HEIGHT_ABOVE_CAR = 0.35
-const ARROW_LOOKAHEAD_S = 1.5
-const ARROW_MAX_YAW = THREE.MathUtils.degToRad(70)
-
 // predvajanje
-const PLAYBACK_SPEED = { initial: 1, min: 0.25, max: 10, step: 0.25 }
+const PLAYBACK_SPEED = { initial: 1, min: 0, max: 10, step: 0.25 }
 const SEEK_STEPS = 10_000 //položaji za slider
 
 // ostalo
@@ -195,8 +190,6 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     const vehicleRig = new THREE.Group()
     vehicleRig.position.y = CAR_BASE_Y
     scene.add(vehicleRig)
-    const directionArrow = createDirectionArrow()
-    vehicleRig.add(directionArrow)
 
     let carModel: CarModel | null = null
     let drivenGround: DrivenGround | null = null
@@ -261,8 +254,6 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         }
 
         carModel = prepareCar(car, bodyTexture, lightsTexture, wheelTexture)
-        const carTop = new THREE.Box3().setFromObject(carModel.car).max.y
-        directionArrow.position.set(0, carTop + ARROW_HEIGHT_ABOVE_CAR, 0)
         vehicleRig.add(carModel.car)
 
         drivenGround = createDrivenGround(carModel)
@@ -365,14 +356,6 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       if (recordGroundRow(ground, road, car.wheelRadius, vibration) || gainChanged) rebuildGroundMesh(ground)
     }
 
-    function updateDirectionArrow(motion: MotionState | null, deltaSeconds: number) {
-      directionArrow.visible = carModel !== null && motion !== null
-      const targetYaw = motion
-        ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(motion.turn) * ARROW_LOOKAHEAD_S, -ARROW_MAX_YAW, ARROW_MAX_YAW)
-        : 0
-      directionArrow.rotation.y = THREE.MathUtils.damp(directionArrow.rotation.y, targetYaw, 6, deltaSeconds)
-    }
-
     const animate = () => {
       frame = requestAnimationFrame(animate)
       const now = performance.now()
@@ -428,7 +411,6 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         updateWheels(carModel, ready, deltaSeconds)
         if (drivenGround) updateGround(drivenGround, carModel, ready, didSeek, motionSample?.vibration ?? 0)
       }
-      updateDirectionArrow(motionSample, dampSeconds)
 
       controls.update()
       renderer.render(scene, camera)

@@ -112,24 +112,6 @@ export function prepareCar(
   return { car, wheels, wheelRadius, rearAxleZ, wheelbase, frontWheels }
 }
 
-export function createDirectionArrow(): THREE.Group {
-  const material = new THREE.MeshStandardMaterial({
-    color: 0xffc83d, emissive: 0xffa000, emissiveIntensity: 0.45, roughness: 0.5,
-  })
-  const shaftLength = 1.2
-  const headLength = 0.45
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, shaftLength, 16), material)
-  shaft.rotation.x = Math.PI / 2
-  shaft.position.z = -0.2
-  const head = new THREE.Mesh(new THREE.ConeGeometry(0.2, headLength, 24), material)
-  head.rotation.x = Math.PI / 2
-  head.position.z = shaft.position.z + shaftLength / 2 + headLength / 2
-  const arrow = new THREE.Group()
-  arrow.add(shaft, head)
-  arrow.visible = false
-  return arrow
-}
-
 export function setTileQuality(tile: RoadTile, quality: RoadQuality) {
   tile.quality = quality
   ROAD_QUALITIES.forEach(q => { tile.variants[q].visible = q === quality })

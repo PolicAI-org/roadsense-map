@@ -5,7 +5,6 @@ export type MotionState = {
   pitch: number
   roll: number
   bounce: number
-  turn: number
   vibration: number
 }
 export type Motion = MotionState & { t: number }
@@ -50,13 +49,12 @@ export function toMotion(samples: PacketData[]): Motion[] {
   const vibrations = vibrationLevels(samples.filter(s => s.sensor === 'accel'))
 
   const out: Motion[] = []
-  let pitch = 0, roll = 0, bounce = 0, ry = 0, vibration = 0
+  let pitch = 0, roll = 0, bounce = 0, vibration = 0
   let accelIndex = 0
   let lastGyroT: number | null = null
 
   for (const s of samples) {
     if (s.sensor === 'gyro') {
-      ry = (s.z - gyroBias.z) * GYRO_DPS_PER_LSB
       if (lastGyroT !== null) {
         const dt = Math.max(0, (s.t - lastGyroT) / 1000)
         const leak = Math.exp(-dt / TILT_DECAY_S)
@@ -68,7 +66,7 @@ export function toMotion(samples: PacketData[]): Motion[] {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
       vibration = vibrations[accelIndex++]
     }
-    out.push({ t: s.t, pitch, roll, bounce, turn: ry, vibration })
+    out.push({ t: s.t, pitch, roll, bounce, vibration })
   }
   return out
 }
@@ -83,6 +81,6 @@ export function sampleMotion(motion: Motion[], play: { idx: number }, time: numb
   const lerp = (key: keyof MotionState) => THREE.MathUtils.lerp(current[key], next[key], alpha)
   return {
     pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'),
-    turn: lerp('turn'), vibration: lerp('vibration'),
+    vibration: lerp('vibration'),
   }
 }
