@@ -5,7 +5,7 @@ import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import type { PlaybackPosition } from '../playback'
 import type { SurroundingFeature } from '../surroundings'
 
-import carModelUrl from '../assets/car_stolen.obj?url'
+import carModelUrl from '../assets/car.obj?url'
 import carBodyTextureUrl from '../assets/CompactBlue.png'
 import carLightsTextureUrl from '../assets/lights.jpg'
 import carWheelTextureUrl from '../assets/wheel_C_Diffuse.png'
@@ -22,7 +22,7 @@ type MotionState = {
   pitch: number
   roll: number
   bounce: number
-  ry: number
+  turn: number
   vibration: number
 }
 type Motion = MotionState & { t: number }
@@ -84,30 +84,30 @@ const ARROW_LOOKAHEAD_S = 1.5
 const ARROW_MAX_YAW = THREE.MathUtils.degToRad(70)
 
 // prevožena podlaga
-const GROUND_LENGTH = 15 // koliko metrov podlage za avtom
+const GROUND_LENGTH = 20
 const GROUND_STEP = 0.25
 const GROUND_MAX_ROWS = Math.ceil(GROUND_LENGTH / GROUND_STEP) + 2
 const GROUND_TOP_COLUMNS = 5
 const GROUND_COLUMNS = GROUND_TOP_COLUMNS + 2 // zgornja ploskev in dva stranska robova
 const GROUND_OVERHANG = 0.25 // koliko sega podlaga čez kolesa
-const GROUND_BASE_HEIGHT = 0.05 // višina ravne podlage, da so vidne tudi luknje
-const GROUND_HEIGHT_GAIN = { initial: 4, min: 0, max: 10, step: 0.5 } // pretiravanje višine grbin in lukenj
+const GROUND_BASE_HEIGHT = 0.05
+const GROUND_HEIGHT_GAIN = { initial: 2, min: 0, max: 10, step: 0.5 } // pretiravanje višine grbin in lukenj
 const GROUND_TAPER = 1.5 // na koliko metrih se podlaga na koncih spusti do ceste
-const GROUND_SMOOTH_VIBRATION = 0.2 // m/s², do sem je podlaga zelena
-const GROUND_ROUGH_VIBRATION = 0.9 // m/s², od tu naprej je podlaga rdeča
+const GROUND_SMOOTH_VIBRATION = 0.2 // m/s² tresljanja do katerih je podalaga zelena
+const GROUND_ROUGH_VIBRATION = 0.9
 const GROUND_GOOD_COLOR = new THREE.Color(ROAD_COLORS[1])
 const GROUND_BAD_COLOR = new THREE.Color(ROAD_COLORS[3])
 
 // predvajanje
-const PLAYBACK_SPEED = { initial: 1, min: 0.25, max: 4, step: 0.25 }
-const SEEK_STEPS = 10_000
+const PLAYBACK_SPEED = { initial: 1, min: 0.25, max: 10, step: 0.25 }
+const SEEK_STEPS = 10_000 //položaji za slider
 
 // senzorji
 const GYRO_DPS_PER_LSB = 0.0175
 const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
 const ACCEL_MS2_PER_LSB = 0.000061 * 9.81
 const TILT_DECAY_S = 1.0
-const VIBRATION_DETREND_MS = 150 // manjše okno upošteva le hitrejše tresljaje
+const VIBRATION_DETREND_MS = 150 // v x ms oknu se odstrani povprečje tresljajev, da se izločijo vzponi v hrib, itd. in ostanejo samo tresljaji
 const VIBRATION_WINDOW_MS = 250 // večje okno bolj zgladi barvo
 
 // ostalo
@@ -121,30 +121,6 @@ const OVERLAY_BOX: CSSProperties = {
   border: '1px solid rgba(255,255,255,0.12)',
   boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
   fontSize: 12, fontWeight: 600,
-}
-
-// ---- pomožne funkcije ----
-function lastIndexAtOrBefore(count: number, keyAt: (index: number) => number, value: number): number {
-  let lo = -1, hi = count - 1
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (keyAt(mid) <= value) lo = mid; else hi = mid - 1
-  }
-  return lo
-}
-
-function headingOf(direction: THREE.Vector3): number {
-  return Math.atan2(direction.x, direction.z)
-}
-
-function byQuality<T>(make: (quality: RoadQuality) => T): Record<RoadQuality, T> {
-  return { 1: make(1), 2: make(2), 3: make(3) }
-}
-
-function clampQuality(value: number): RoadQuality {
-  if (value >= 3) return 3
-  if (value >= 2) return 2
-  return 1
 }
 
 // ---- pot in časovnica predvajanja ----
@@ -184,7 +160,7 @@ function buildRoute(coordinates: Coordinate[]): RouteData | null {
     const previous = points[points.length - 1]
     if (previous && previous.distanceToSquared(local) < 0.25) return
     points.push(local)
-    qualities.push(clampQuality(point.quality))
+    qualities.push(point.quality >= 3 ? 3 : point.quality >= 2 ? 2 : 1)
     rawTimes.push(point.ts)
   })
   if (points.length < 2) return null
@@ -226,7 +202,7 @@ function routeProgressAt(route: RouteData, time: number): number {
   const last = times.length - 1
   if (time <= times[0]) return 0
   if (time >= times[last]) return 1
-  const lo = lastIndexAtOrBefore(times.length, i => times[i], time)
+  const lo = times.findLastIndex(t => t <= time)
   const hi = lo + 1
   const span = times[hi] - times[lo]
   const f = span > 0 ? (time - times[lo]) / span : 0
@@ -235,7 +211,7 @@ function routeProgressAt(route: RouteData, time: number): number {
 
 function qualityIndexAt(route: RouteData, distance: number): number {
   const { cumulativeDistance: cum } = route
-  const lo = THREE.MathUtils.clamp(lastIndexAtOrBefore(cum.length, i => cum[i], distance), 0, cum.length - 2)
+  const lo = THREE.MathUtils.clamp(cum.findLastIndex(d => d <= distance), 0, cum.length - 2)
   const hi = lo + 1
   return distance - cum[lo] > cum[hi] - distance ? hi : lo
 }
@@ -259,28 +235,14 @@ function progressAtTime(route: RouteData, timeline: Timeline, time: number): num
   return timeline.duration > 0 ? THREE.MathUtils.clamp((time - timeline.t0) / timeline.duration, 0, 1) : 0
 }
 
-function gpsSpeedAt(samples: SpeedSample[], time: number): number {
-  const index = lastIndexAtOrBefore(samples.length, i => samples[i].t, time)
-  return samples[Math.max(0, index)].v
-}
-
-function speedKmhAt(route: RouteData, timeline: Timeline, gpsSpeed: SpeedSample[], time: number): number {
-  if (gpsSpeed.length > 0) return gpsSpeedAt(gpsSpeed, time) * 3.6
-
-  const halfWindow = 500
-  const ta = Math.max(timeline.t0, time - halfWindow)
-  const tb = Math.min(timeline.t0 + timeline.duration, time + halfWindow)
-  if (tb <= ta) return 0
-  const meters = (progressAtTime(route, timeline, tb) - progressAtTime(route, timeline, ta)) * route.length
-  return meters / ((tb - ta) / 1000) * 3.6
-}
-
 function routeCurvatureAt(route: RouteData, progress: number): number {
   const span = Math.min(STEER_CURVATURE_SPAN, route.length / 4) / route.length
   const progressA = Math.max(0, progress - span)
   const progressB = Math.min(1, progress + span)
+  const tangentA = route.curve.getTangentAt(progressA)
+  const tangentB = route.curve.getTangentAt(progressB)
   const headingChange = THREE.MathUtils.euclideanModulo(
-    headingOf(route.curve.getTangentAt(progressB)) - headingOf(route.curve.getTangentAt(progressA)) + Math.PI,
+    Math.atan2(tangentB.x, tangentB.z) - Math.atan2(tangentA.x, tangentA.z) + Math.PI,
     Math.PI * 2,
   ) - Math.PI
   const distance = (progressB - progressA) * route.length
@@ -340,7 +302,7 @@ function toMotion(samples: PacketData[]): Motion[] {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
       vibration = vibrations[accelIndex++]
     }
-    out.push({ t: s.t, pitch, roll, bounce, ry, vibration })
+    out.push({ t: s.t, pitch, roll, bounce, turn: ry, vibration })
   }
   return out
 }
@@ -355,7 +317,7 @@ function sampleMotion(motion: Motion[], play: { idx: number }, time: number): Mo
   const lerp = (key: keyof MotionState) => THREE.MathUtils.lerp(current[key], next[key], alpha)
   return {
     pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'),
-    ry: lerp('ry'), vibration: lerp('vibration'),
+    turn: lerp('turn'), vibration: lerp('vibration'),
   }
 }
 
@@ -853,12 +815,18 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         ;[bodyTexture, lightsTexture, wheelTexture, goodTexture, badTexture, veryBadTexture]
           .forEach(texture => configureTexture(texture, renderer))
 
-        const roadModels = { 1: goodRoad, 2: badRoad, 3: veryBadRoad }
-        const roadTextures = { 1: goodTexture, 2: badTexture, 3: veryBadTexture }
-        const templates = byQuality(quality => prepareRoadModel(roadModels[quality], roadTextures[quality], quality))
+        const templates = {
+          1: prepareRoadModel(goodRoad, goodTexture, 1),
+          2: prepareRoadModel(badRoad, badTexture, 2),
+          3: prepareRoadModel(veryBadRoad, veryBadTexture, 3),
+        }
         for (let index = 0; index < ROAD_TILE_COUNT; index++) {
           const root = new THREE.Group()
-          const variants = byQuality(quality => templates[quality].clone(true))
+          const variants = {
+            1: templates[1].clone(true),
+            2: templates[2].clone(true),
+            3: templates[3].clone(true),
+          }
           ROAD_QUALITIES.forEach(quality => root.add(variants[quality]))
           const tile: RoadTile = { root, variants, quality: 1 }
           setTileQuality(tile, 1)
@@ -892,7 +860,8 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
 
     function placeRoad(route: RouteData, progress: number, now: number) {
       const point = route.curve.getPointAt(progress)
-      const heading = headingOf(route.curve.getTangentAt(progress))
+      const tangent = route.curve.getTangentAt(progress)
+      const heading = Math.atan2(tangent.x, tangent.z)
       road.rotation.y = -heading
       road.position.copy(point).applyAxisAngle(Y_AXIS, -heading).negate()
       road.position.z += carModel?.rearAxleZ ?? 0
@@ -917,7 +886,8 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
 
         const tileProgress = THREE.MathUtils.clamp(tileDistance / route.length, 0, 1)
         tile.root.position.copy(route.curve.getPointAt(tileProgress))
-        tile.root.rotation.y = headingOf(route.curve.getTangentAt(tileProgress))
+        const tangent = route.curve.getTangentAt(tileProgress)
+        tile.root.rotation.y = Math.atan2(tangent.x, tangent.z)
 
         const quality = route.qualities[qualityIndexAt(route, tileDistance)] ?? 1
         if (quality !== tile.quality) setTileQuality(tile, quality)
@@ -972,7 +942,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     function updateDirectionArrow(motion: MotionState | null, deltaSeconds: number) {
       directionArrow.visible = carModel !== null && motion !== null
       const targetYaw = motion
-        ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(motion.ry) * ARROW_LOOKAHEAD_S, -ARROW_MAX_YAW, ARROW_MAX_YAW)
+        ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(motion.turn) * ARROW_LOOKAHEAD_S, -ARROW_MAX_YAW, ARROW_MAX_YAW)
         : 0
       directionArrow.rotation.y = THREE.MathUtils.damp(directionArrow.rotation.y, targetYaw, 6, deltaSeconds)
     }
@@ -1007,8 +977,6 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       if (route) {
         const progress = progressAtTime(route, timeline, playbackTime)
         const travelled = progress * route.length
-        smoothedSpeed = THREE.MathUtils.damp(
-          smoothedSpeed, speedKmhAt(route, timeline, gpsSpeedRef.current, playbackTime), 6, dampSeconds)
         steerCurvature = THREE.MathUtils.damp(steerCurvature, routeCurvatureAt(route, progress), 4, dampSeconds)
 
         const quality = route.qualities[qualityIndexAt(route, travelled)] ?? 1
@@ -1018,12 +986,15 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         }
         placeRoad(route, progress, now)
         updateRoadTiles(route, travelled)
-      } else {
-        smoothedSpeed = THREE.MathUtils.damp(smoothedSpeed, 0, 6, dampSeconds)
       }
 
+      const gpsSpeed = gpsSpeedRef.current
+      const speedIndex = Math.max(0, gpsSpeed.findLastIndex(sample => sample.t <= playbackTime))
+      const speedSample = gpsSpeed[speedIndex] as SpeedSample | undefined
+      smoothedSpeed = THREE.MathUtils.damp(smoothedSpeed, (speedSample?.v ?? 0) * 3.6, 6, dampSeconds)
       if (readoutRef.current) {
-        readoutRef.current.textContent = motionSample ? `Hitrost: ${smoothedSpeed.toFixed(1)} km/h` : ''
+        readoutRef.current.textContent = speedSample ? `Hitrost: ${smoothedSpeed.toFixed(1)} km/h` : 'Ni podatkov'
+        readoutRef.current.style.color = speedSample ? '' : ROAD_COLORS[3]
       }
 
       updateVehicleBody(motionSample, dampSeconds)

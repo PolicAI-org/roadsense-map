@@ -1,6 +1,6 @@
 # Blender 4.0.2
 # www.blender.org
-mtllib car_stolen.mtl
+mtllib car.mtl
 o Wheel_C
 v 0.733012 0.266157 0.916377
 v 0.733012 0.322344 0.925276
