@@ -22,6 +22,7 @@ type MotionState = {
   roll: number
   bounce: number
   ry: number
+  vibration: number
 }
 type Motion = MotionState & { t: number }
 type RoadQuality = 1 | 2 | 3
@@ -70,6 +71,7 @@ const CAR_MAX_ROLL = 0.1
 const CAR_BOUNCE_GAIN = 0.02
 const CAR_BOUNCE_MIN = -0.045
 const CAR_BOUNCE_MAX = 0.06
+const CAR_BOUNCE_BOOST = { initial: 1, min: 0, max: 5, step: 0.25 } // pretiravanje poskakovanja avtomobila
 
 // krmiljenje
 const STEER_CURVATURE_SPAN = 2
@@ -80,33 +82,43 @@ const ARROW_HEIGHT_ABOVE_CAR = 0.35
 const ARROW_LOOKAHEAD_S = 1.5
 const ARROW_MAX_YAW = THREE.MathUtils.degToRad(70)
 
-// sledi koles
-const WHEEL_TRAIL_LENGTH = 15 // Koliko metrov trace-a za avtom
-const WHEEL_TRAIL_STEP = 0.05
-const WHEEL_TRAIL_MAX_POINTS = Math.ceil(WHEEL_TRAIL_LENGTH / WHEEL_TRAIL_STEP) + 2
-const WHEEL_TRAIL_HALF_WIDTH = 0.05
-const WHEEL_TRAIL_LIFT = 0.03
-const WHEEL_TRAIL_Y_GAIN = 8 // pretiravana intenziteta trace-a
-const WHEEL_TRAIL_FULL_DEVIATION = 0.03 // koliko do spremembe barve
-const TRAIL_GOOD_COLOR = new THREE.Color(ROAD_COLORS[1])
-const TRAIL_BAD_COLOR = new THREE.Color(ROAD_COLORS[3])
+// prevožena podlaga
+const GROUND_LENGTH = 15 // koliko metrov podlage za avtom
+const GROUND_STEP = 0.25
+const GROUND_MAX_ROWS = Math.ceil(GROUND_LENGTH / GROUND_STEP) + 2
+const GROUND_TOP_COLUMNS = 5
+const GROUND_COLUMNS = GROUND_TOP_COLUMNS + 2 // zgornja ploskev in dva stranska robova
+const GROUND_OVERHANG = 0.25 // koliko sega podlaga čez kolesa
+const GROUND_BASE_HEIGHT = 0.05 // višina ravne podlage, da so vidne tudi luknje
+const GROUND_HEIGHT_GAIN = { initial: 4, min: 0, max: 10, step: 0.5 } // pretiravanje višine grbin in lukenj
+const GROUND_TAPER = 1.5 // na koliko metrih se podlaga na koncih spusti do ceste
+const GROUND_SMOOTH_VIBRATION = 0.2 // m/s², do sem je podlaga zelena
+const GROUND_ROUGH_VIBRATION = 0.9 // m/s², od tu naprej je podlaga rdeča
+const GROUND_GOOD_COLOR = new THREE.Color(ROAD_COLORS[1])
+const GROUND_BAD_COLOR = new THREE.Color(ROAD_COLORS[3])
+
+// predvajanje
+const PLAYBACK_SPEED = { initial: 1, min: 0.25, max: 4, step: 0.25 }
 
 // senzorji
 const GYRO_DPS_PER_LSB = 0.0175
 const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
 const ACCEL_MS2_PER_LSB = 0.000061 * 9.81
 const TILT_DECAY_S = 1.0
+const VIBRATION_DETREND_MS = 150 // manjše okno upošteva le hitrejše tresljaje
+const VIBRATION_WINDOW_MS = 250 // večje okno bolj zgladi barvo
 
 // ostalo
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 
 const OVERLAY_BOX: CSSProperties = {
-  position: 'absolute', left: 16, zIndex: 2,
-  padding: '7px 11px', borderRadius: 8,
+  position: 'absolute', zIndex: 2, width: 200, boxSizing: 'border-box',
+  display: 'grid', gap: 6,
+  padding: '8px 11px', borderRadius: 8,
   color: '#f4f8fc', background: 'rgba(5, 12, 24, 0.78)',
   border: '1px solid rgba(255,255,255,0.12)',
   boxShadow: '0 4px 18px rgba(0,0,0,0.24)',
-  pointerEvents: 'none', fontSize: 13, fontWeight: 600,
+  fontSize: 12, fontWeight: 600,
 }
 
 // ---- pomožne funkcije ----
@@ -275,6 +287,23 @@ function routeCurvatureAt(route: RouteData, progress: number): number {
 
 // ---- senzorji ----
 
+function movingAverage(times: number[], values: number[], halfWindow: number): number[] {
+  let from = 0, to = 0, sum = 0
+  return times.map(time => {
+    while (to < times.length && times[to] <= time + halfWindow) sum += values[to++]
+    while (times[from] < time - halfWindow) sum -= values[from++]
+    return sum / (to - from)
+  })
+}
+
+function vibrationLevels(accel: PacketData[]): number[] {
+  const times = accel.map(s => s.t)
+  const vertical = accel.map(s => s.z * ACCEL_MS2_PER_LSB)
+  const slow = movingAverage(times, vertical, VIBRATION_DETREND_MS)
+  const energy = vertical.map((value, i) => (value - slow[i]) ** 2)
+  return movingAverage(times, energy, VIBRATION_WINDOW_MS).map(value => Math.sqrt(Math.max(0, value)))
+}
+
 function toMotion(samples: PacketData[]): Motion[] {
   const mean = (sensor: 'gyro' | 'accel') => {
     const m = { x: 0, y: 0, z: 0 }
@@ -288,9 +317,11 @@ function toMotion(samples: PacketData[]): Motion[] {
   }
   const gyroBias = mean('gyro')
   const accelMean = mean('accel')
+  const vibrations = vibrationLevels(samples.filter(s => s.sensor === 'accel'))
 
   const out: Motion[] = []
-  let pitch = 0, roll = 0, bounce = 0, ry = 0
+  let pitch = 0, roll = 0, bounce = 0, ry = 0, vibration = 0
+  let accelIndex = 0
   let lastGyroT: number | null = null
 
   for (const s of samples) {
@@ -305,8 +336,9 @@ function toMotion(samples: PacketData[]): Motion[] {
       lastGyroT = s.t
     } else {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
+      vibration = vibrations[accelIndex++]
     }
-    out.push({ t: s.t, pitch, roll, bounce, ry })
+    out.push({ t: s.t, pitch, roll, bounce, ry, vibration })
   }
   return out
 }
@@ -319,7 +351,10 @@ function sampleMotion(motion: Motion[], play: { idx: number }, time: number): Mo
   const next = motion[Math.min(play.idx + 1, motion.length - 1)]
   const alpha = THREE.MathUtils.clamp((time - current.t) / Math.max(1, next.t - current.t), 0, 1)
   const lerp = (key: keyof MotionState) => THREE.MathUtils.lerp(current[key], next[key], alpha)
-  return { pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'), ry: lerp('ry') }
+  return {
+    pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'),
+    ry: lerp('ry'), vibration: lerp('vibration'),
+  }
 }
 
 // ---- 3D modeli ----
@@ -468,92 +503,144 @@ function disposeScene(scene: THREE.Scene) {
   textures.forEach(texture => texture.dispose())
 }
 
-// ---- sledi koles ----
+// ---- prevožena podlaga ----
 
-type WheelTrailPoint = { x: number; y: number; z: number; deviation: number; along: number }
-type WheelTrail = {
-  wheel: THREE.Object3D
+type GroundEdge = { x: number; z: number; deviation: number }
+type GroundRow = { left: GroundEdge; right: GroundEdge; along: number; vibration: number }
+type DrivenGround = {
+  leftWheel: THREE.Object3D
+  rightWheel: THREE.Object3D
   restY: number
-  points: WheelTrailPoint[]
+  heightGain: number
+  rows: GroundRow[]
   mesh: THREE.Mesh
 }
 
-function createWheelTrail(wheel: THREE.Object3D, restY: number): WheelTrail {
+function createDrivenGround({ car, wheels, frontWheels, wheelRadius }: CarModel): DrivenGround {
+  const [leftWheel, rightWheel] = wheels
+    .filter(wheel => !frontWheels.some(front => front.mesh === wheel))
+    .sort((a, b) => b.position.x - a.position.x)
+
+  const vertexCount = GROUND_MAX_ROWS * GROUND_COLUMNS
   const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.BufferAttribute(
-    new Float32Array(WHEEL_TRAIL_MAX_POINTS * 2 * 3), 3).setUsage(THREE.DynamicDrawUsage))
-  geometry.setAttribute('color', new THREE.BufferAttribute(
-    new Float32Array(WHEEL_TRAIL_MAX_POINTS * 2 * 4), 4).setUsage(THREE.DynamicDrawUsage))
+  for (const name of ['position', 'color']) {
+    geometry.setAttribute(name, new THREE.BufferAttribute(
+      new Float32Array(vertexCount * 3), 3).setUsage(THREE.DynamicDrawUsage))
+  }
   const indices: number[] = []
-  for (let i = 0; i < WHEEL_TRAIL_MAX_POINTS - 1; i++) {
-    const a = i * 2
-    indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+  for (let row = 0; row < GROUND_MAX_ROWS - 1; row++) {
+    for (let column = 0; column < GROUND_COLUMNS - 1; column++) {
+      const a = row * GROUND_COLUMNS + column
+      const b = a + GROUND_COLUMNS
+      indices.push(a, b, a + 1, a + 1, b, b + 1)
+    }
   }
   geometry.setIndex(indices)
   geometry.setDrawRange(0, 0)
-  const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    vertexColors: true, flatShading: true, roughness: 0.9, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   }))
+  const grid = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    color: 0x10202c, wireframe: true, transparent: true, opacity: 0.35,
+  }))
+  grid.frustumCulled = false
+  mesh.add(grid)
   mesh.frustumCulled = false
-  return { wheel, restY, points: [], mesh }
+  mesh.receiveShadow = true
+  const restY = CAR_BASE_Y + car.position.y + leftWheel.position.y - wheelRadius
+  return { leftWheel, rightWheel, restY, heightGain: GROUND_HEIGHT_GAIN.initial, rows: [], mesh }
 }
 
-function resetWheelTrail(trail: WheelTrail) {
-  trail.points.length = 0
-  trail.mesh.geometry.setDrawRange(0, 0)
+function resetDrivenGround(ground: DrivenGround) {
+  ground.rows.length = 0
+  ground.mesh.geometry.setDrawRange(0, 0)
 }
 
 const wheelHub = new THREE.Vector3()
-const trailColor = new THREE.Color()
+const groundColor = new THREE.Color()
 
-function updateWheelTrail(trail: WheelTrail, road: THREE.Object3D, wheelRadius: number) {
-  const { points } = trail
-  trail.wheel.getWorldPosition(wheelHub)
-  const deviation = wheelHub.y - wheelRadius - trail.restY
-  road.worldToLocal(wheelHub)
+function recordGroundRow(ground: DrivenGround, road: THREE.Object3D, wheelRadius: number, vibration: number): boolean {
+  const { rows } = ground
+  const contactOf = (wheel: THREE.Object3D): GroundEdge => {
+    wheel.getWorldPosition(wheelHub)
+    const deviation = wheelHub.y - wheelRadius - ground.restY
+    road.worldToLocal(wheelHub)
+    return { x: wheelHub.x, z: wheelHub.z, deviation }
+  }
+  const left = contactOf(ground.leftWheel)
+  const right = contactOf(ground.rightWheel)
 
-  const last = points[points.length - 1] as WheelTrailPoint | undefined
-  const step = last ? Math.hypot(wheelHub.x - last.x, wheelHub.z - last.z) : 0
-  if (last && step < WHEEL_TRAIL_STEP) return
+  const last = rows[rows.length - 1] as GroundRow | undefined
+  const step = last
+    ? Math.hypot(left.x + right.x - last.left.x - last.right.x, left.z + right.z - last.left.z - last.right.z) / 2
+    : 0
+  if (last && step < GROUND_STEP) return false
 
-  const y = Math.max(0.005, WHEEL_TRAIL_LIFT + deviation * WHEEL_TRAIL_Y_GAIN)
-  points.push({ x: wheelHub.x, y, z: wheelHub.z, deviation, along: last ? last.along + step : 0 })
-  const head = points[points.length - 1].along
-  while (points.length > WHEEL_TRAIL_MAX_POINTS || head - points[0].along > WHEEL_TRAIL_LENGTH) points.shift()
+  const head = last ? last.along + step : 0
+  rows.push({ left, right, along: head, vibration })
+  while (rows.length > GROUND_MAX_ROWS || head - rows[0].along > GROUND_LENGTH) rows.shift()
+  return true
+}
 
-  const geometry = trail.mesh.geometry
-  const positions = geometry.attributes.position.array as Float32Array
-  const colors = geometry.attributes.color.array as Float32Array
-  points.forEach((p, i) => {
-    const before = points[Math.max(0, i - 1)]
-    const after = points[Math.min(points.length - 1, i + 1)]
-    const dx = after.x - before.x
-    const dz = after.z - before.z
-    const length = Math.hypot(dx, dz) || 1
-    const sideX = (-dz / length) * WHEEL_TRAIL_HALF_WIDTH
-    const sideZ = (dx / length) * WHEEL_TRAIL_HALF_WIDTH
-    const o = i * 6
-    positions[o] = p.x - sideX; positions[o + 1] = p.y; positions[o + 2] = p.z - sideZ
-    positions[o + 3] = p.x + sideX; positions[o + 4] = p.y; positions[o + 5] = p.z + sideZ
+function rebuildGroundMesh({ rows, mesh, heightGain }: DrivenGround) {
+  const { position, color } = mesh.geometry.attributes
+  const head = rows[rows.length - 1].along
+  const tail = rows[0].along
+  rows.forEach((row, rowIndex) => {
+    const taper = THREE.MathUtils.smoothstep(Math.min(head - row.along, row.along - tail), 0, GROUND_TAPER)
+    const width = Math.hypot(row.right.x - row.left.x, row.right.z - row.left.z)
+    const overhang = GROUND_OVERHANG / width
+    const roughness = THREE.MathUtils.clamp(
+      THREE.MathUtils.inverseLerp(GROUND_SMOOTH_VIBRATION, GROUND_ROUGH_VIBRATION, row.vibration), 0, 1)
+    groundColor.copy(GROUND_GOOD_COLOR).lerp(GROUND_BAD_COLOR, roughness)
 
-    trailColor.copy(TRAIL_GOOD_COLOR)
-      .lerp(TRAIL_BAD_COLOR, Math.min(1, Math.abs(p.deviation) / WHEEL_TRAIL_FULL_DEVIATION))
-    const alpha = 0.9 * THREE.MathUtils.clamp(1 - (head - p.along) / WHEEL_TRAIL_LENGTH, 0, 1)
-    const c = i * 8
-    colors[c] = colors[c + 4] = trailColor.r
-    colors[c + 1] = colors[c + 5] = trailColor.g
-    colors[c + 2] = colors[c + 6] = trailColor.b
-    colors[c + 3] = colors[c + 7] = alpha
+    for (let column = 0; column < GROUND_COLUMNS; column++) {
+      const topColumn = THREE.MathUtils.clamp(column - 1, 0, GROUND_TOP_COLUMNS - 1)
+      const isSkirt = topColumn !== column - 1
+      const across = THREE.MathUtils.lerp(-overhang, 1 + overhang, topColumn / (GROUND_TOP_COLUMNS - 1))
+      const deviation = THREE.MathUtils.lerp(row.left.deviation, row.right.deviation, across)
+      const height = Math.max(0.01, (GROUND_BASE_HEIGHT + deviation * heightGain) * taper)
+      const vertex = rowIndex * GROUND_COLUMNS + column
+      position.setXYZ(
+        vertex,
+        THREE.MathUtils.lerp(row.left.x, row.right.x, across),
+        isSkirt ? 0 : height,
+        THREE.MathUtils.lerp(row.left.z, row.right.z, across),
+      )
+      color.setXYZ(vertex, groundColor.r, groundColor.g, groundColor.b)
+    }
   })
-  geometry.attributes.position.needsUpdate = true
-  geometry.attributes.color.needsUpdate = true
-  geometry.setDrawRange(0, Math.max(0, points.length - 1) * 6)
+  position.needsUpdate = true
+  color.needsUpdate = true
+  mesh.geometry.setDrawRange(0, (rows.length - 1) * (GROUND_COLUMNS - 1) * 6)
 }
 
 // ---- komponenta ----
 
-export default function Scene({ fileId, onPositionChange }: {
+function SettingSlider({ label, value, range, onChange }: {
+  label: string
+  value: number
+  range: { min: number; max: number; step: number }
+  onChange: (value: number) => void
+}) {
+  return (
+    <label style={{ display: 'grid', gridTemplateColumns: '72px 1fr 34px', alignItems: 'center', gap: 6 }}>
+      {label}
+      <input
+        type="range" min={range.min} max={range.max} step={range.step} value={value}
+        onChange={event => onChange(Number(event.target.value))}
+        style={{ width: '100%', minWidth: 0, margin: 0, cursor: 'pointer' }}
+      />
+      <span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{value}×</span>
+    </label>
+  )
+}
+
+export default function Scene({ fileId, compact, onPositionChange }: {
   fileId: number | null
+  compact: boolean
   onPositionChange: (position: PlaybackPosition | null) => void
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
@@ -563,7 +650,11 @@ export default function Scene({ fileId, onPositionChange }: {
   const timelineRef = useRef<Timeline>({ t0: 0, duration: 0 })
   const routeRef = useRef<RouteData | null>(null)
   const positionCallbackRef = useRef(onPositionChange)
-  const playRef = useRef({ start: performance.now(), idx: 0 })
+  const playRef = useRef({ elapsedMs: 0, idx: 0 })
+  const [heightGain, setHeightGain] = useState(GROUND_HEIGHT_GAIN.initial)
+  const [bounceBoost, setBounceBoost] = useState(CAR_BOUNCE_BOOST.initial)
+  const [playbackSpeed, setPlaybackSpeed] = useState(PLAYBACK_SPEED.initial)
+  const settingsRef = useRef({ heightGain, bounceBoost, playbackSpeed })
   const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
   const [driveReady, setDriveReady] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -574,6 +665,10 @@ export default function Scene({ fileId, onPositionChange }: {
   }, [onPositionChange])
 
   useEffect(() => {
+    settingsRef.current = { heightGain, bounceBoost, playbackSpeed }
+  }, [heightGain, bounceBoost, playbackSpeed])
+
+  useEffect(() => {
     let active = true
     motionRef.current = []
     gpsSpeedRef.current = []
@@ -581,7 +676,7 @@ export default function Scene({ fileId, onPositionChange }: {
     timelineRef.current = { t0: 0, duration: 0 }
     positionCallbackRef.current(null)
     setDriveReady(false)
-    playRef.current = { start: performance.now(), idx: 0 }
+    playRef.current = { elapsedMs: 0, idx: 0 }
     setDisplayedQuality(1)
     if (fileId == null) return () => { active = false }
 
@@ -597,7 +692,7 @@ export default function Scene({ fileId, onPositionChange }: {
       gpsSpeedRef.current = gpsSpeed
       routeRef.current = route
       timelineRef.current = buildTimeline(motion, route)
-      playRef.current = { start: performance.now(), idx: 0 }
+      playRef.current = { elapsedMs: 0, idx: 0 }
       setDriveReady(route !== null)
     }).catch(error => {
       console.error('Drive data load failed:', error)
@@ -668,7 +763,7 @@ export default function Scene({ fileId, onPositionChange }: {
     vehicleRig.add(directionArrow)
 
     let carModel: CarModel | null = null
-    let wheelTrails: WheelTrail[] = []
+    let drivenGround: DrivenGround | null = null
 
     // ---- stanje med sličicami ----
     let disposed = false
@@ -680,7 +775,7 @@ export default function Scene({ fileId, onPositionChange }: {
     let smoothedSpeed = 0
     let wheelAngle = 0
     let steerCurvature = 0
-    let wheelTrailStart = playRef.current.start
+    let drivenGroundPlay = playRef.current
 
     const loadScene = async () => {
       try {
@@ -724,10 +819,8 @@ export default function Scene({ fileId, onPositionChange }: {
         directionArrow.position.set(0, carTop + ARROW_HEIGHT_ABOVE_CAR, 0)
         vehicleRig.add(carModel.car)
 
-        const { car: carGroup, wheelRadius } = carModel
-        wheelTrails = carModel.wheels.map(wheel =>
-          createWheelTrail(wheel, CAR_BASE_Y + carGroup.position.y + wheel.position.y - wheelRadius))
-        wheelTrails.forEach(trail => road.add(trail.mesh))
+        drivenGround = createDrivenGround(carModel)
+        road.add(drivenGround.mesh)
 
         roadTiles.forEach(tile => ROAD_QUALITIES.forEach(quality => { tile.variants[quality].visible = true }))
         renderer.compile(scene, camera)
@@ -783,7 +876,7 @@ export default function Scene({ fileId, onPositionChange }: {
       const targetPitch = motion ? THREE.MathUtils.clamp(motion.pitch, -CAR_MAX_PITCH, CAR_MAX_PITCH) : 0
       const targetRoll = motion ? THREE.MathUtils.clamp(motion.roll, -CAR_MAX_ROLL, CAR_MAX_ROLL) : 0
       const targetBounce = motion
-        ? THREE.MathUtils.clamp(motion.bounce * CAR_BOUNCE_GAIN, CAR_BOUNCE_MIN, CAR_BOUNCE_MAX)
+        ? Math.max(CAR_BOUNCE_MIN, Math.min(motion.bounce * CAR_BOUNCE_GAIN, CAR_BOUNCE_MAX) * settingsRef.current.bounceBoost)
         : 0
       vehicleRig.rotation.x = THREE.MathUtils.damp(vehicleRig.rotation.x, -targetPitch, 8, deltaSeconds)
       vehicleRig.rotation.z = THREE.MathUtils.damp(vehicleRig.rotation.z, targetRoll, 8, deltaSeconds)
@@ -801,15 +894,18 @@ export default function Scene({ fileId, onPositionChange }: {
       })
     }
 
-    function updateWheelTrails(car: CarModel, ready: boolean) {
-      if (playRef.current.start !== wheelTrailStart || !ready) {
-        wheelTrailStart = playRef.current.start
-        wheelTrails.forEach(resetWheelTrail)
+    function updateGround(ground: DrivenGround, car: CarModel, ready: boolean, vibration: number) {
+      if (playRef.current !== drivenGroundPlay || !ready) {
+        drivenGroundPlay = playRef.current
+        resetDrivenGround(ground)
       }
       if (!ready) return
       road.updateMatrixWorld()
       vehicleRig.updateMatrixWorld()
-      wheelTrails.forEach(trail => updateWheelTrail(trail, road, car.wheelRadius))
+      const { heightGain } = settingsRef.current
+      const gainChanged = ground.heightGain !== heightGain
+      ground.heightGain = heightGain
+      if (recordGroundRow(ground, road, car.wheelRadius, vibration) || gainChanged) rebuildGroundMesh(ground)
     }
 
     function updateDirectionArrow(motion: MotionState | null, deltaSeconds: number) {
@@ -823,17 +919,20 @@ export default function Scene({ fileId, onPositionChange }: {
     const animate = () => {
       frame = requestAnimationFrame(animate)
       const now = performance.now()
-      const deltaSeconds = Math.min((now - previousFrame) / 1000, 0.05)
+      const frameMs = now - previousFrame
       previousFrame = now
+      const { playbackSpeed } = settingsRef.current
+      const deltaSeconds = Math.min(frameMs / 1000, 0.05) * playbackSpeed
 
       const route = routeRef.current
       const ready = route !== null
       const motion = motionRef.current
       const timeline = timelineRef.current
 
-      const elapsedMs = Math.max(0, now - playRef.current.start)
-      const playbackTime = timeline.t0 + Math.min(elapsedMs, timeline.duration)
-      const motionSample = ready && motion.length > 1 ? sampleMotion(motion, playRef.current, playbackTime) : null
+      const play = playRef.current
+      play.elapsedMs = Math.min(play.elapsedMs + frameMs * playbackSpeed, timeline.duration)
+      const playbackTime = timeline.t0 + play.elapsedMs
+      const motionSample = ready && motion.length > 1 ? sampleMotion(motion, play, playbackTime) : null
 
       road.visible = ready
       if (route) {
@@ -861,7 +960,7 @@ export default function Scene({ fileId, onPositionChange }: {
       updateVehicleBody(motionSample, deltaSeconds)
       if (carModel) {
         updateWheels(carModel, ready, deltaSeconds)
-        updateWheelTrails(carModel, ready)
+        if (drivenGround) updateGround(drivenGround, carModel, ready, motionSample?.vibration ?? 0)
       }
       updateDirectionArrow(motionSample, deltaSeconds)
 
@@ -895,13 +994,16 @@ export default function Scene({ fileId, onPositionChange }: {
   return (
     <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
       {driveReady && (
-        <div style={{ ...OVERLAY_BOX, top: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
-          {ROAD_LABELS[displayedQuality]}
+        <div style={{ ...OVERLAY_BOX, ...(compact ? { top: 8, right: 46 } : { top: 16, right: 16 }) }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ width: 9, height: 9, borderRadius: '50%', background: ROAD_COLORS[displayedQuality] }} />
+            {ROAD_LABELS[displayedQuality]}
+          </div>
+          <div ref={readoutRef} style={{ fontVariantNumeric: 'tabular-nums' }} />
+          <SettingSlider label="Podlaga" value={heightGain} range={GROUND_HEIGHT_GAIN} onChange={setHeightGain} />
+          <SettingSlider label="Odskok" value={bounceBoost} range={CAR_BOUNCE_BOOST} onChange={setBounceBoost} />
+          <SettingSlider label="Predvajanje" value={playbackSpeed} range={PLAYBACK_SPEED} onChange={setPlaybackSpeed} />
         </div>
-      )}
-      {driveReady && (
-        <div ref={readoutRef} style={{ ...OVERLAY_BOX, top: 56, fontVariantNumeric: 'tabular-nums' }} />
       )}
       {(loading || loadError) && (
         <div style={{
