@@ -3,6 +3,7 @@ import type { FeatureCollection, LineString } from 'geojson'
 import maplibregl from 'maplibre-gl'
 import type { GeoJSONSource } from 'maplibre-gl'
 import type { PlaybackPosition } from './playback'
+import type { SurroundingFeature } from './surroundings'
 import 'maplibre-gl/dist/maplibre-gl.css'
 
 type Coordinate = {
@@ -37,11 +38,12 @@ function createPlaybackMarker() {
   return element
 }
 
-export default function Map({ refreshKey, visibleFileIds, boundsToFit, playbackPosition }: {
+export default function Map({ refreshKey, visibleFileIds, boundsToFit, playbackPosition, onSurroundingsChange }: {
   refreshKey: number
   visibleFileIds: number[]
   boundsToFit: [[number, number], [number, number]] | null
   playbackPosition: PlaybackPosition | null
+  onSurroundingsChange: (features: SurroundingFeature[]) => void
 }) {
   const mapContainer = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
@@ -132,6 +134,42 @@ export default function Map({ refreshKey, visibleFileIds, boundsToFit, playbackP
     })
     mapRef.current = map
 
+    let previousSnapshot = ''
+    map.on('idle', () => {
+      const features: SurroundingFeature[] = []
+      const seen = new Set<string>()
+      if (map.getZoom() >= 13) {
+        const layers = map.getStyle().layers.filter(layer =>
+          (layer.type === 'fill' || layer.type === 'fill-extrusion') &&
+          'source-layer' in layer && layer['source-layer'],
+        )
+        if (layers.length) for (const feature of map.queryRenderedFeatures({ layers: layers.map(layer => layer.id) })) {
+          const geometry = feature.geometry
+          if (geometry.type !== 'Polygon' && geometry.type !== 'MultiPolygon') continue
+          const sourceLayer = feature.sourceLayer ?? ''
+          const category = String(feature.properties.class ?? feature.properties.kind ?? feature.properties.landuse ?? '')
+          const kind = sourceLayer === 'building' ? 'building'
+            : sourceLayer === 'water' ? 'water'
+              : /park|forest|wood|grass|meadow|garden|recreation|nature_reserve/i.test(category + ' ' + sourceLayer)
+                ? 'green' : null
+          if (!kind) continue
+          const rawHeight = Number(feature.properties.render_height ?? feature.properties.height)
+          const height = Number.isFinite(rawHeight) && rawHeight > 0 ? Math.min(rawHeight, 100) : 6
+          for (const coordinates of geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates) {
+            const key = JSON.stringify([kind, coordinates])
+            if (seen.has(key)) continue
+            seen.add(key)
+            features.push({ kind, coordinates, height })
+          }
+        }
+      }
+      const snapshot = JSON.stringify(features)
+      if (snapshot !== previousSnapshot) {
+        previousSnapshot = snapshot
+        onSurroundingsChange(features)
+      }
+    })
+
     map.on('load', async () => {
       map.addSource('road', {
         type: 'geojson',
@@ -162,7 +200,7 @@ export default function Map({ refreshKey, visibleFileIds, boundsToFit, playbackP
       mapRef.current = null
       map.remove()
     }
-  }, [])
+  }, [onSurroundingsChange])
 
   useEffect(() => {
     void reloadRoadData()

@@ -4,6 +4,7 @@ import Map from './Map'
 import Sidebar from './components/Sidebar'
 import ScenePanel from './components/ScenePanel'
 import type { PlaybackPosition } from './playback'
+import type { SurroundingFeature } from './surroundings'
 
 const PIP_MARGIN = 16
 const PIP_MIN_W = 240
@@ -17,6 +18,7 @@ export default function App() {
   const [boundsToFit, setBoundsToFit] = useState<Bounds | null>(null)
   const [visibleFileIds, setVisibleFileIds] = useState<number[]>([])
   const [playbackPosition, setPlaybackPosition] = useState<PlaybackPosition | null>(null)
+  const [surroundings, setSurroundings] = useState<SurroundingFeature[]>([])
 
   const [swapped, setSwapped] = useState(false)
   const [pip, setPip] = useState({ w: 420, h: 300 })
@@ -93,12 +95,13 @@ export default function App() {
             visibleFileIds={visibleFileIds}
             boundsToFit={boundsToFit}
             playbackPosition={playbackPosition}
+            onSurroundingsChange={setSurroundings}
           />
           {swapped && pipControls}
         </div>
 
         <div style={swapped ? fullStyle : pipStyle}>
-          <ScenePanel fileId={selectedFileId} onPositionChange={handlePlaybackPosition} />
+          <ScenePanel fileId={selectedFileId} onPositionChange={handlePlaybackPosition} surroundings={surroundings} />
           {!swapped && pipControls}
         </div>
       </div>
