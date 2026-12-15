@@ -3,6 +3,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import type { PlaybackPosition } from '../playback'
+import type { SurroundingFeature } from '../surroundings'
 
 import carModelUrl from '../assets/car_stolen.obj?url'
 import carBodyTextureUrl from '../assets/CompactBlue.png'
@@ -242,7 +243,7 @@ function prepareCar(
   return car
 }
 
-function disposeScene(scene: THREE.Scene) {
+function disposeScene(scene: THREE.Object3D) {
   const geometries = new Set<THREE.BufferGeometry>()
   const materials = new Set<THREE.Material>()
   const textures = new Set<THREE.Texture>()
@@ -264,14 +265,54 @@ function disposeScene(scene: THREE.Scene) {
   textures.forEach(texture => texture.dispose())
 }
 
-export default function Scene({ fileId, onPositionChange }: {
+function buildSurroundings(route: RouteData, features: SurroundingFeature[]) {
+  const group = new THREE.Group()
+  const bounds = new THREE.Box3().setFromPoints(route.curve.points).expandByScalar(65)
+  const colors = { building: 0xb9ac9d, green: 0x65934e, water: 0x5395ae }
+  const materials = new Map<SurroundingFeature['kind'], THREE.MeshLambertMaterial>()
+
+  for (const { kind, coordinates, height } of features) {
+    const rings = coordinates.map(ring => ring.map(([lon, lat]) => new THREE.Vector2(
+      (lon - route.origin.lon) * route.metersPerLongitudeDegree,
+      (route.origin.lat - lat) * 110_540,
+    )))
+    const [outline, ...holes] = rings
+    if (!outline || outline.length < 4 || !rings.every(ring => ring.every(point =>
+      Number.isFinite(point.x) && Number.isFinite(point.y),
+    ))) continue
+    const area = new THREE.Box2().setFromPoints(outline)
+    if (area.max.x < bounds.min.x || area.min.x > bounds.max.x ||
+        -area.min.y < bounds.min.z || -area.max.y > bounds.max.z) continue
+
+    const shape = new THREE.Shape(outline)
+    shape.holes = holes.filter(ring => ring.length >= 4).map(ring => new THREE.Path(ring))
+    const geometry = kind === 'building'
+      ? new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false })
+      : new THREE.ShapeGeometry(shape)
+    let material = materials.get(kind)
+    if (!material) {
+      material = new THREE.MeshLambertMaterial({ color: colors[kind] })
+      materials.set(kind, material)
+    }
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.rotation.x = -Math.PI / 2
+    mesh.position.y = kind === 'building' ? -0.28 : kind === 'water' ? -0.25 : -0.27
+    mesh.receiveShadow = true
+    group.add(mesh)
+  }
+  return group
+}
+
+export default function Scene({ fileId, onPositionChange, surroundings }: {
   fileId: number | null
   onPositionChange: (position: PlaybackPosition | null) => void
+  surroundings: SurroundingFeature[]
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   const motionRef = useRef<Motion[]>([])
   const qualitiesRef = useRef<RoadQuality[]>([1])
   const routeRef = useRef<RouteData | null>(null)
+  const surroundingsRef = useRef(surroundings)
   const driveReadyRef = useRef(false)
   const positionCallbackRef = useRef(onPositionChange)
   const playRef = useRef({ start: performance.now(), idx: 0 })
@@ -287,6 +328,10 @@ export default function Scene({ fileId, onPositionChange }: {
   useEffect(() => {
     positionCallbackRef.current = onPositionChange
   }, [onPositionChange])
+
+  useEffect(() => {
+    surroundingsRef.current = surroundings
+  }, [surroundings])
 
   useEffect(() => {
     let active = true
@@ -331,6 +376,9 @@ export default function Scene({ fileId, onPositionChange }: {
     let lastDisplayedQuality: RoadQuality = 1
     let vehicleRig: THREE.Group | null = null
     let road: THREE.Group | null = null
+    let surroundingsGroup: THREE.Group | null = null
+    let surroundingsRoute: RouteData | null = null
+    let renderedFeatures: SurroundingFeature[] | null = null
     const roadTiles: RoadTile[] = []
 
     const scene = new THREE.Scene()
@@ -520,6 +568,16 @@ export default function Scene({ fileId, onPositionChange }: {
       }
 
       const route = routeRef.current
+      if (road && (route !== surroundingsRoute || surroundingsRef.current !== renderedFeatures)) {
+        if (surroundingsGroup) {
+          road.remove(surroundingsGroup)
+          disposeScene(surroundingsGroup)
+        }
+        surroundingsRoute = route
+        renderedFeatures = surroundingsRef.current
+        surroundingsGroup = route ? buildSurroundings(route, renderedFeatures) : null
+        if (surroundingsGroup) road.add(surroundingsGroup)
+      }
       const qualities = qualitiesRef.current
       const motionSpan = motion.length > 1 ? motion[motion.length - 1].t - motion[0].t : 0
       const fallbackDuration = route ? (route.length / ROAD_SPEED) * 1000 : 0
