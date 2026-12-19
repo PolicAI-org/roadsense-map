@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { Pause, Play } from 'lucide-react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
@@ -26,6 +27,14 @@ import gravelTextureUrl from '../assets/roads/gravely.jpg'
 
 // ---- tipi ----
 type SpeedSample = { t: number; v: number }
+type SensorReadoutRefs = {
+  gyroX: HTMLSpanElement | null
+  gyroY: HTMLSpanElement | null
+  gyroZ: HTMLSpanElement | null
+  accelX: HTMLSpanElement | null
+  accelY: HTMLSpanElement | null
+  accelZ: HTMLSpanElement | null
+}
 
 // ---- konstante ----
 // cesta
@@ -46,9 +55,16 @@ const STEER_MAX = THREE.MathUtils.degToRad(35)
 // predvajanje
 const PLAYBACK_SPEED = { initial: 1, min: 0, max: 10, step: 0.25 }
 const SEEK_STEPS = 10_000 //položaji za slider
+const SENSOR_UI_UPDATE_MS = 100
 
 // ostalo
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
+
+function formatSensorValue(value: number, decimals: number, unit: string): string {
+  const threshold = 0.5 * 10 ** -decimals
+  const normalized = Math.abs(value) < threshold ? 0 : value
+  return `${normalized.toFixed(decimals)} ${unit}`
+}
 
 const OVERLAY_BOX: CSSProperties = {
   position: 'absolute', zIndex: 2, width: 200, boxSizing: 'border-box',
@@ -70,6 +86,10 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   const readoutRef = useRef<HTMLDivElement>(null)
+  const sensorRefs = useRef<SensorReadoutRefs>({
+    gyroX: null, gyroY: null, gyroZ: null,
+    accelX: null, accelY: null, accelZ: null,
+  })
   const seekRef = useRef<HTMLInputElement>(null)
   const motionRef = useRef<Motion[]>([])
   const gpsSpeedRef = useRef<SpeedSample[]>([])
@@ -81,8 +101,10 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
   const [heightGain, setHeightGain] = useState(GROUND_HEIGHT_GAIN.initial)
   const [bounceBoost, setBounceBoost] = useState(CAR_BOUNCE_BOOST.initial)
   const [playbackSpeed, setPlaybackSpeed] = useState(PLAYBACK_SPEED.initial)
+  const lastPlaybackSpeedRef = useRef(PLAYBACK_SPEED.initial)
   const settingsRef = useRef({ heightGain, bounceBoost, playbackSpeed })
   const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
+  const [sensorAvailability, setSensorAvailability] = useState({ gyro: false, accel: false })
   const [driveReady, setDriveReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -107,6 +129,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     timelineRef.current = { t0: 0, duration: 0 }
     positionCallbackRef.current(null)
     setDriveReady(false)
+    setSensorAvailability({ gyro: false, accel: false })
     playRef.current = { elapsedMs: 0, idx: 0 }
     setDisplayedQuality(1)
     if (fileId == null) return () => { active = false }
@@ -124,6 +147,10 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       routeRef.current = route
       timelineRef.current = buildTimeline(motion, route)
       playRef.current = { elapsedMs: 0, idx: 0 }
+      setSensorAvailability({
+        gyro: packets.some(p => p.sensor === 'gyro'),
+        accel: packets.some(p => p.sensor === 'accel'),
+      })
       setDriveReady(route !== null)
     }).catch(error => {
       console.error('Drive data load failed:', error)
@@ -203,6 +230,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     let frame = 0
     let previousFrame = performance.now()
     let lastMapUpdate = 0
+    let lastSensorUpdate = 0
     let lastMapProgress = -1
     let lastDisplayedQuality: RoadQuality = 1
     let smoothedSpeed = 0
@@ -360,6 +388,21 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       if (recordGroundRow(ground, road, car.wheelRadius, vibration) || gainChanged) rebuildGroundMesh(ground)
     }
 
+    function updateSensorReadout(motion: MotionState | null, now: number, force: boolean) {
+      const refs = sensorRefs.current
+      const isEmpty = (refs.gyroX !== null && !refs.gyroX.textContent)
+        || (refs.accelX !== null && !refs.accelX.textContent)
+      if (!force && !isEmpty && now - lastSensorUpdate < SENSOR_UI_UPDATE_MS) return
+      lastSensorUpdate = now
+
+      if (refs.gyroX) refs.gyroX.textContent = motion ? formatSensorValue(motion.gyroX, 1, '°/s') : '—'
+      if (refs.gyroY) refs.gyroY.textContent = motion ? formatSensorValue(motion.gyroY, 1, '°/s') : '—'
+      if (refs.gyroZ) refs.gyroZ.textContent = motion ? formatSensorValue(motion.gyroZ, 1, '°/s') : '—'
+      if (refs.accelX) refs.accelX.textContent = motion ? formatSensorValue(motion.accelX, 2, 'G') : '—'
+      if (refs.accelY) refs.accelY.textContent = motion ? formatSensorValue(motion.accelY, 2, 'G') : '—'
+      if (refs.accelZ) refs.accelZ.textContent = motion ? formatSensorValue(motion.accelZ, 2, 'G') : '—'
+    }
+
     const animate = () => {
       frame = requestAnimationFrame(animate)
       const now = performance.now()
@@ -383,7 +426,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       if (seekRef.current && timeline.duration > 0) {
         seekRef.current.value = String(Math.round(play.elapsedMs / timeline.duration * SEEK_STEPS))
       }
-      const motionSample = ready && motion.length > 1 ? sampleMotion(motion, play, playbackTime) : null
+      const motionSample = ready && motion.length > 0 ? sampleMotion(motion, play, playbackTime) : null
 
       road.visible = ready
       updateSurroundings(route)
@@ -409,6 +452,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         readoutRef.current.textContent = speedSample ? `Hitrost: ${smoothedSpeed.toFixed(1)} km/h` : 'Ni podatkov'
         readoutRef.current.style.color = speedSample ? '' : ROAD_COLORS[3]
       }
+      updateSensorReadout(motionSample, now, didSeek)
 
       updateVehicleBody(motionSample, dampSeconds)
       if (carModel) {
@@ -443,8 +487,58 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     }
   }, [])
 
+  const handlePlaybackSpeedChange = (speed: number) => {
+    if (speed > 0) lastPlaybackSpeedRef.current = speed
+    setPlaybackSpeed(speed)
+  }
+
+  const togglePause = () => {
+    if (playbackSpeed > 0) {
+      lastPlaybackSpeedRef.current = playbackSpeed
+      setPlaybackSpeed(0)
+    } else {
+      setPlaybackSpeed(lastPlaybackSpeedRef.current > 0 ? lastPlaybackSpeedRef.current : PLAYBACK_SPEED.initial)
+    }
+  }
+
   return (
     <div ref={mountRef} style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
+      {driveReady && (
+        <div style={{
+          ...OVERLAY_BOX,
+          pointerEvents: 'none',
+          ...(compact
+            ? { top: 18, left: 8, width: 146, padding: '6px 9px', fontSize: 11, gap: 4 }
+            : { top: 16, left: 16, width: 170 }),
+        }}>
+          <div style={{ display: 'grid', gap: 2 }}>
+            <div style={{ color: 'rgba(244, 248, 252, 0.7)' }}>Žiroskop</div>
+            {sensorAvailability.gyro ? (
+              (['X', 'Y', 'Z'] as const).map(axis => (
+                <div key={axis} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontVariantNumeric: 'tabular-nums' }}>
+                  <span style={{ color: 'rgba(244, 248, 252, 0.65)' }}>{axis}</span>
+                  <span ref={el => { sensorRefs.current[`gyro${axis}`] = el }} />
+                </div>
+              ))
+            ) : (
+              <div style={{ color: ROAD_COLORS[3] }}>Ni podatkov</div>
+            )}
+          </div>
+          <div style={{ borderTop: '1px solid rgba(255,255,255,0.12)', paddingTop: compact ? 4 : 6, display: 'grid', gap: 2 }}>
+            <div style={{ color: 'rgba(244, 248, 252, 0.7)' }}>Pospeškometer</div>
+            {sensorAvailability.accel ? (
+              (['X', 'Y', 'Z'] as const).map(axis => (
+                <div key={axis} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontVariantNumeric: 'tabular-nums' }}>
+                  <span style={{ color: 'rgba(244, 248, 252, 0.65)' }}>{axis}</span>
+                  <span ref={el => { sensorRefs.current[`accel${axis}`] = el }} />
+                </div>
+              ))
+            ) : (
+              <div style={{ color: ROAD_COLORS[3] }}>Ni podatkov</div>
+            )}
+          </div>
+        </div>
+      )}
       {driveReady && (
         <div style={{ ...OVERLAY_BOX, ...(compact ? { top: 8, right: 46 } : { top: 16, right: 16 }) }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -454,25 +548,42 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
           <div ref={readoutRef} style={{ fontVariantNumeric: 'tabular-nums' }} />
           <SettingSlider label="Podlaga" value={heightGain} range={GROUND_HEIGHT_GAIN} onChange={setHeightGain} />
           <SettingSlider label="Odskok" value={bounceBoost} range={CAR_BOUNCE_BOOST} onChange={setBounceBoost} />
-          <SettingSlider label="Predvajanje" value={playbackSpeed} range={PLAYBACK_SPEED} onChange={setPlaybackSpeed} />
+          <SettingSlider label="Predvajanje" value={playbackSpeed} range={PLAYBACK_SPEED} onChange={handlePlaybackSpeedChange} />
         </div>
       )}
       {driveReady && !loading && !loadError && (
-        <label style={{
+        <div style={{
           ...OVERLAY_BOX, width: 'auto', bottom: 16, left: 16, right: 16,
-          display: 'flex', alignItems: 'center', gap: 12,
+          display: 'flex', alignItems: 'center', gap: 10,
         }}>
-          Položaj v posnetku
-          <input
-            ref={seekRef}
-            type="range" min={0} max={SEEK_STEPS} defaultValue={0}
-            onChange={event => {
-              const progress = event.currentTarget.valueAsNumber / SEEK_STEPS
-              playRef.current = { elapsedMs: progress * timelineRef.current.duration, idx: 0 }
+          <button
+            type="button"
+            onClick={togglePause}
+            title={playbackSpeed === 0 ? 'Nadaljuj predvajanje' : 'Pavziraj predvajanje'}
+            aria-label={playbackSpeed === 0 ? 'Nadaljuj predvajanje' : 'Pavziraj predvajanje'}
+            style={{
+              width: 26, height: 26, flexShrink: 0,
+              display: 'grid', placeItems: 'center',
+              borderRadius: 6, cursor: 'pointer', padding: 0,
+              background: 'rgba(255,255,255,0.1)', color: '#f4f8fc',
+              border: '1px solid rgba(255,255,255,0.18)',
             }}
-            style={{ flex: 1, minWidth: 0, margin: 0, cursor: 'pointer' }}
-          />
-        </label>
+          >
+            {playbackSpeed === 0 ? <Play size={13} /> : <Pause size={13} />}
+          </button>
+          <label style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
+            Položaj v posnetku
+            <input
+              ref={seekRef}
+              type="range" min={0} max={SEEK_STEPS} defaultValue={0}
+              onChange={event => {
+                const progress = event.currentTarget.valueAsNumber / SEEK_STEPS
+                playRef.current = { elapsedMs: progress * timelineRef.current.duration, idx: 0 }
+              }}
+              style={{ flex: 1, minWidth: 0, margin: 0, cursor: 'pointer' }}
+            />
+          </label>
+        </div>
       )}
       {(loading || loadError) && (
         <div style={{
