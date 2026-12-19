@@ -6,12 +6,19 @@ export type MotionState = {
   roll: number
   bounce: number
   vibration: number
+  gyroX: number
+  gyroY: number
+  gyroZ: number
+  accelX: number
+  accelY: number
+  accelZ: number
 }
 export type Motion = MotionState & { t: number }
 
 const GYRO_DPS_PER_LSB = 0.0175
 const GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * Math.PI / 180
-const ACCEL_MS2_PER_LSB = 0.000061 * 9.81
+const ACCEL_G_PER_LSB = 0.000061
+const ACCEL_MS2_PER_LSB = ACCEL_G_PER_LSB * 9.81
 const TILT_DECAY_S = 1.0
 const VIBRATION_DETREND_MS = 150 // v x ms oknu se odstrani povprečje tresljajev, da se izločijo vzponi v hrib, itd. in ostanejo samo tresljaji
 const VIBRATION_WINDOW_MS = 250 // večje okno bolj zgladi barvo
@@ -48,8 +55,17 @@ export function toMotion(samples: PacketData[]): Motion[] {
   const accelMean = mean('accel')
   const vibrations = vibrationLevels(samples.filter(s => s.sensor === 'accel'))
 
+  const firstGyro = samples.find(s => s.sensor === 'gyro')
+  const firstAccel = samples.find(s => s.sensor === 'accel')
+
   const out: Motion[] = []
   let pitch = 0, roll = 0, bounce = 0, vibration = 0
+  let gyroX = (firstGyro?.x ?? 0) * GYRO_DPS_PER_LSB
+  let gyroY = (firstGyro?.y ?? 0) * GYRO_DPS_PER_LSB
+  let gyroZ = (firstGyro?.z ?? 0) * GYRO_DPS_PER_LSB
+  let accelX = (firstAccel?.x ?? 0) * ACCEL_G_PER_LSB
+  let accelY = (firstAccel?.y ?? 0) * ACCEL_G_PER_LSB
+  let accelZ = (firstAccel?.z ?? 0) * ACCEL_G_PER_LSB
   let accelIndex = 0
   let lastGyroT: number | null = null
 
@@ -61,12 +77,18 @@ export function toMotion(samples: PacketData[]): Motion[] {
         pitch = pitch * leak + (s.y - gyroBias.y) * GYRO_RAD_PER_LSB * dt
         roll = roll * leak + (s.x - gyroBias.x) * GYRO_RAD_PER_LSB * dt
       }
+      gyroX = s.x * GYRO_DPS_PER_LSB
+      gyroY = s.y * GYRO_DPS_PER_LSB
+      gyroZ = s.z * GYRO_DPS_PER_LSB
       lastGyroT = s.t
     } else {
       bounce = (s.z - accelMean.z) * ACCEL_MS2_PER_LSB
       vibration = vibrations[accelIndex++]
+      accelX = s.x * ACCEL_G_PER_LSB
+      accelY = s.y * ACCEL_G_PER_LSB
+      accelZ = s.z * ACCEL_G_PER_LSB
     }
-    out.push({ t: s.t, pitch, roll, bounce, vibration })
+    out.push({ t: s.t, pitch, roll, bounce, vibration, gyroX, gyroY, gyroZ, accelX, accelY, accelZ })
   }
   return out
 }
@@ -82,5 +104,7 @@ export function sampleMotion(motion: Motion[], play: { idx: number }, time: numb
   return {
     pitch: lerp('pitch'), roll: lerp('roll'), bounce: lerp('bounce'),
     vibration: lerp('vibration'),
+    gyroX: lerp('gyroX'), gyroY: lerp('gyroY'), gyroZ: lerp('gyroZ'),
+    accelX: lerp('accelX'), accelY: lerp('accelY'), accelZ: lerp('accelZ'),
   }
 }
