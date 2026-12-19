@@ -8,7 +8,20 @@ import type { SurroundingFeature } from '../surroundings'
 import { buildRoute, buildTimeline, METERS_PER_LATITUDE_DEGREE, progressAtTime, qualityIndexAt, routeCurvatureAt, type RouteData, type Timeline } from '../scene/route'
 import { sampleMotion, toMotion, type Motion, type MotionState } from '../scene/motion'
 import { configureTexture, disposeScene, prepareCar, prepareRoadModel, setTileQuality, type CarModel, type RoadTile } from '../scene/models'
-import { CAR_BASE_Y, createDrivenGround, GROUND_HEIGHT_GAIN, rebuildGroundMesh, recordGroundRow, resetDrivenGround, type DrivenGround } from '../scene/drivenGround'
+import {
+  CAR_BASE_Y,
+  CAR_MAX_PITCH,
+  CAR_MAX_ROLL,
+  computeVehicleBounce,
+  createDrivenGround,
+  GROUND_AHEAD_LENGTH,
+  GROUND_HEIGHT_GAIN,
+  rebuildGroundMesh,
+  recordGroundRow,
+  resetDrivenGround,
+  updateAheadGround,
+  type DrivenGround,
+} from '../scene/drivenGround'
 import { buildSurroundings } from '../scene/surroundings3d'
 import { ROAD_COLORS, ROAD_LABELS, ROAD_QUALITIES, type RoadQuality } from '../scene/roadQuality'
 import SettingSlider from './SettingSlider'
@@ -42,11 +55,6 @@ const ROAD_TILE_SPACING = 3
 const ROAD_TILE_COUNT = 13
 
 // karoserija avtomobila
-const CAR_MAX_PITCH = 0.12
-const CAR_MAX_ROLL = 0.1
-const CAR_BOUNCE_GAIN = 0.02
-const CAR_BOUNCE_MIN = -0.045
-const CAR_BOUNCE_MAX = 0.06
 const CAR_BOUNCE_BOOST = { initial: 1, min: 0, max: 5, step: 0.25 } // pretiravanje poskakovanja avtomobila
 
 // krmiljenje
@@ -100,9 +108,10 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
   const playRef = useRef({ elapsedMs: 0, idx: 0 })
   const [heightGain, setHeightGain] = useState(GROUND_HEIGHT_GAIN.initial)
   const [bounceBoost, setBounceBoost] = useState(CAR_BOUNCE_BOOST.initial)
+  const [aheadLength, setAheadLength] = useState(GROUND_AHEAD_LENGTH.initial)
   const [playbackSpeed, setPlaybackSpeed] = useState(PLAYBACK_SPEED.initial)
   const lastPlaybackSpeedRef = useRef(PLAYBACK_SPEED.initial)
-  const settingsRef = useRef({ heightGain, bounceBoost, playbackSpeed })
+  const settingsRef = useRef({ heightGain, bounceBoost, aheadLength, playbackSpeed })
   const [displayedQuality, setDisplayedQuality] = useState<RoadQuality>(1)
   const [sensorAvailability, setSensorAvailability] = useState({ gyro: false, accel: false })
   const [driveReady, setDriveReady] = useState(false)
@@ -118,8 +127,8 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
   }, [surroundings])
 
   useEffect(() => {
-    settingsRef.current = { heightGain, bounceBoost, playbackSpeed }
-  }, [heightGain, bounceBoost, playbackSpeed])
+    settingsRef.current = { heightGain, bounceBoost, aheadLength, playbackSpeed }
+  }, [heightGain, bounceBoost, aheadLength, playbackSpeed])
 
   useEffect(() => {
     let active = true
@@ -289,7 +298,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
         vehicleRig.add(carModel.car)
 
         drivenGround = createDrivenGround(carModel)
-        road.add(drivenGround.mesh)
+        road.add(drivenGround.mesh, drivenGround.aheadMesh)
 
         roadTiles.forEach(tile => ROAD_QUALITIES.forEach(quality => { tile.variants[quality].visible = true }))
         renderer.compile(scene, camera)
@@ -346,9 +355,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
     function updateVehicleBody(motion: MotionState | null, deltaSeconds: number) {
       const targetPitch = motion ? THREE.MathUtils.clamp(motion.pitch, -CAR_MAX_PITCH, CAR_MAX_PITCH) : 0
       const targetRoll = motion ? THREE.MathUtils.clamp(motion.roll, -CAR_MAX_ROLL, CAR_MAX_ROLL) : 0
-      const targetBounce = motion
-        ? Math.max(CAR_BOUNCE_MIN, Math.min(motion.bounce * CAR_BOUNCE_GAIN, CAR_BOUNCE_MAX) * settingsRef.current.bounceBoost)
-        : 0
+      const targetBounce = motion ? computeVehicleBounce(motion.bounce, settingsRef.current.bounceBoost) : 0
       vehicleRig.rotation.x = THREE.MathUtils.damp(vehicleRig.rotation.x, -targetPitch, 8, deltaSeconds)
       vehicleRig.rotation.z = THREE.MathUtils.damp(vehicleRig.rotation.z, targetRoll, 8, deltaSeconds)
       vehicleRig.position.y = THREE.MathUtils.damp(vehicleRig.position.y, CAR_BASE_Y + targetBounce, 8, deltaSeconds)
@@ -377,15 +384,35 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       if (surroundingsGroup) road.add(surroundingsGroup)
     }
 
-    function updateGround(ground: DrivenGround, car: CarModel, ready: boolean, didSeek: boolean, vibration: number) {
-      if (didSeek || !ready) resetDrivenGround(ground)
-      if (!ready) return
+    function updateGround(
+      ground: DrivenGround,
+      car: CarModel,
+      route: RouteData | null,
+      timeline: Timeline,
+      motion: Motion[],
+      playIdx: number,
+      travelled: number,
+      didSeek: boolean,
+      vibration: number,
+    ) {
+      if (didSeek || !route) resetDrivenGround(ground)
+      if (!route) return
       road.updateMatrixWorld()
       vehicleRig.updateMatrixWorld()
-      const { heightGain } = settingsRef.current
+      const { heightGain, bounceBoost, aheadLength, playbackSpeed } = settingsRef.current
       const gainChanged = ground.heightGain !== heightGain
+      const boostChanged = ground.bounceBoost !== bounceBoost
+      const aheadChanged = ground.aheadLength !== aheadLength
       ground.heightGain = heightGain
-      if (recordGroundRow(ground, road, car.wheelRadius, vibration) || gainChanged) rebuildGroundMesh(ground)
+      ground.bounceBoost = bounceBoost
+      ground.aheadLength = aheadLength
+      const prevRemaining = ground.remainingAhead
+      const recorded = recordGroundRow(ground, road, car.wheelRadius, vibration, travelled)
+      if (recorded || didSeek || gainChanged || boostChanged || aheadChanged || playbackSpeed > 0 || (aheadLength > 0 && ground.aheadMesh.geometry.drawRange.count === 0)) {
+        updateAheadGround(ground, route, timeline, motion, playIdx, travelled)
+      }
+      const taperChanged = prevRemaining !== ground.remainingAhead && (prevRemaining < 1.5 || ground.remainingAhead < 1.5)
+      if (recorded || gainChanged || taperChanged) rebuildGroundMesh(ground)
     }
 
     function updateSensorReadout(motion: MotionState | null, now: number, force: boolean) {
@@ -430,9 +457,10 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
 
       road.visible = ready
       updateSurroundings(route)
+      let travelled = 0
       if (route) {
         const progress = progressAtTime(route, timeline, playbackTime)
-        const travelled = progress * route.length
+        travelled = progress * route.length
         steerCurvature = THREE.MathUtils.damp(steerCurvature, routeCurvatureAt(route, progress), 4, dampSeconds)
 
         const quality = route.qualities[qualityIndexAt(route, travelled)] ?? 1
@@ -457,7 +485,9 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
       updateVehicleBody(motionSample, dampSeconds)
       if (carModel) {
         updateWheels(carModel, ready, deltaSeconds)
-        if (drivenGround) updateGround(drivenGround, carModel, ready, didSeek, motionSample?.vibration ?? 0)
+        if (drivenGround) {
+          updateGround(drivenGround, carModel, route, timeline, motion, play.idx, travelled, didSeek, motionSample?.vibration ?? 0)
+        }
       }
 
       controls.update()
@@ -547,6 +577,7 @@ export default function Scene({ fileId, compact, onPositionChange, surroundings 
           </div>
           <div ref={readoutRef} style={{ fontVariantNumeric: 'tabular-nums' }} />
           <SettingSlider label="Podlaga" value={heightGain} range={GROUND_HEIGHT_GAIN} onChange={setHeightGain} />
+          <SettingSlider label="Napoved" value={aheadLength} range={GROUND_AHEAD_LENGTH} unit=" m" onChange={setAheadLength} />
           <SettingSlider label="Odskok" value={bounceBoost} range={CAR_BOUNCE_BOOST} onChange={setBounceBoost} />
           <SettingSlider label="Predvajanje" value={playbackSpeed} range={PLAYBACK_SPEED} onChange={handlePlaybackSpeedChange} />
         </div>

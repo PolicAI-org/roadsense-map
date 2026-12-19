@@ -1,7 +1,8 @@
-export default function SettingSlider({ label, value, range, onChange }: {
+export default function SettingSlider({ label, value, range, unit = '×', onChange }: {
   label: string
   value: number
   range: { min: number; max: number; step: number }
+  unit?: string
   onChange: (value: number) => void
 }) {
   return (
@@ -12,7 +13,7 @@ export default function SettingSlider({ label, value, range, onChange }: {
         onChange={event => onChange(Number(event.target.value))}
         style={{ width: '100%', minWidth: 0, margin: 0, cursor: 'pointer' }}
       />
-      <span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{value}×</span>
+      <span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{value}{unit}</span>
     </label>
   )
 }

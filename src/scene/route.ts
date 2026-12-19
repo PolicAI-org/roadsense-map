@@ -130,6 +130,27 @@ export function progressAtTime(route: RouteData, timeline: Timeline, time: numbe
   return timeline.duration > 0 ? THREE.MathUtils.clamp((time - timeline.t0) / timeline.duration, 0, 1) : 0
 }
 
+export function timeAtDistance(route: RouteData, timeline: Timeline, distance: number): number {
+  const clamped = THREE.MathUtils.clamp(distance, 0, route.length)
+  const { times, cumulativeDistance } = route
+  if (times.length > 1) {
+    const last = times.length - 1
+    if (clamped <= cumulativeDistance[0]) return times[0]
+    if (clamped >= cumulativeDistance[last]) return times[last]
+    let lo = 0
+    let hi = last
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1
+      if (cumulativeDistance[mid] <= clamped) lo = mid
+      else hi = mid
+    }
+    const span = cumulativeDistance[hi] - cumulativeDistance[lo]
+    const f = span > 0 ? (clamped - cumulativeDistance[lo]) / span : 0
+    return times[lo] + (times[hi] - times[lo]) * f
+  }
+  return route.length > 0 ? timeline.t0 + (clamped / route.length) * timeline.duration : timeline.t0
+}
+
 export function routeCurvatureAt(route: RouteData, progress: number): number {
   const span = Math.min(STEER_CURVATURE_SPAN, route.length / 4) / route.length
   const progressA = Math.max(0, progress - span)
